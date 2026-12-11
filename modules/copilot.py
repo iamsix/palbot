@@ -185,9 +185,37 @@ _GLM_USER_ACTIVITY_TOOL = {
     },
 }
 
+_GLM_BOT_LOGS_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_bot_logs",
+        "description": "Read the tail of the bot's own debug log "
+                       "(logfiles/debug.log). Use when someone asks what went "
+                       "wrong, what the bot logged, about errors or "
+                       "tracebacks, or why a command failed. Returns the most "
+                       "recent log records; pass a filter substring to keep "
+                       "only matching records.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "lines": {
+                    "type": "integer",
+                    "description": "How many recent log records to return "
+                                   "(default 100, max 500)",
+                },
+                "filter": {
+                    "type": "string",
+                    "description": "Case-insensitive substring; only log "
+                                   "records containing it are returned",
+                },
+            },
+        },
+    },
+}
+
 _GLM_TOOLS = [_GLM_WEB_SEARCH_TOOL, _GLM_FETCH_URL_TOOL,
               _GLM_SEARCH_HISTORY_TOOL, _GLM_QUERY_LOG_TOOL,
-              _GLM_USER_ACTIVITY_TOOL]
+              _GLM_USER_ACTIVITY_TOOL, _GLM_BOT_LOGS_TOOL]
 
 # Boundary teaching for the tools, appended to the GLM system prompt only when
 # tools are enabled — static text, so the cached system prefix stays stable for
@@ -201,8 +229,85 @@ _GLM_TOOLS_GUIDANCE = (
     "activity in this server, call get_user_activity with their name directly — "
     "it resolves names and nicknames to user IDs internally, so never run a "
     "separate identity lookup first. For current events or anything outside "
-    "this server, use web_search and fetch_url."
+    "this server, use web_search and fetch_url. When someone asks what went "
+    "wrong, what the bot logged, or why a command failed, call get_bot_logs — "
+    "it tails the bot's own debug log (filter with a substring like 'ERROR' "
+    "or 'Traceback'); analyze the records it returns before answering."
 )
+
+# get_bot_logs tool: the bot's own debug log, tailed from the end.
+BOT_LOG_PATH = os.path.join("logfiles", "debug.log")
+_LOG_TAIL_BYTES = 512 * 1024
+_LOG_RESULT_CHARS = 16000
+_LOG_RECORD_START = re.compile(r"^\[\d{4}-\d{2}-\d{2}")
+
+
+def _read_bot_log_records(filter_text: str | None = None) -> tuple[list[str], int]:
+    """Return (records, total_scanned) from the tail of the bot's debug log.
+
+    Records are log entries kept whole, so multi-line tracebacks stay intact.
+    When filter_text is given, only records containing it (case-insensitive)
+    are returned. Only the last 512 KiB is scanned — that is the "recent"
+    tail — and the first line of the chunk is dropped when the seek landed
+    mid-line.
+    """
+    if not os.path.exists(BOT_LOG_PATH):
+        return [], 0
+    with open(BOT_LOG_PATH, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        start = max(0, size - _LOG_TAIL_BYTES)
+        f.seek(start)
+        chunk = f.read().decode("utf-8", errors="replace")
+    lines = chunk.splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    records: list[list[str]] = []
+    for line in lines:
+        if not records or _LOG_RECORD_START.match(line):
+            records.append([line])
+        else:
+            records[-1].append(line)
+    total = len(records)
+    if filter_text:
+        needle = filter_text.lower()
+        records = [r for r in records if needle in "\n".join(r).lower()]
+    return ["\n".join(r) for r in records], total
+
+
+def _glm_get_bot_logs(args: dict, debug_parts: list, show_debug: bool) -> str:
+    """get_bot_logs tool handler: recent debug-log records, optionally filtered."""
+    try:
+        lines = int(args.get("lines"))
+    except (TypeError, ValueError):
+        lines = 100
+    lines = max(1, min(lines, 500))
+    filter_text = str(args.get("filter") or "").strip() or None
+    if show_debug:
+        if filter_text:
+            debug_parts.append(f'tool=get_bot_logs:"{filter_text[:40]}"')
+        else:
+            debug_parts.append("tool=get_bot_logs:tail")
+    records, total = _read_bot_log_records(filter_text)
+    if not records:
+        if filter_text:
+            return (f"No log records matching '{filter_text}' in the recent "
+                    f"tail of {BOT_LOG_PATH} ({total} records scanned).")
+        return f"{BOT_LOG_PATH} is empty or missing."
+    selected = records[-lines:]
+    text = "\n".join(selected)
+    if len(text) > _LOG_RESULT_CHARS:
+        clipped, used = [], 0
+        for record in reversed(selected):
+            used += len(record) + 1
+            if used > _LOG_RESULT_CHARS and clipped:
+                break
+            clipped.append(record)
+        selected = list(reversed(clipped))
+        text = "\n".join(selected)
+    matched = f" matching '{filter_text}'" if filter_text else ""
+    return (f"[{BOT_LOG_PATH}: showing {len(selected)} of {total} records"
+            f"{matched}]\n{text}")
 
 class Copilot(commands.Cog):
     DISCORD_EPOCH = 1420070400000  # Jan 1, 2015 in ms
@@ -1277,6 +1382,8 @@ RULES:
             return await self._glm_query_message_log(ctx, args, debug_parts, show_debug)
         if name == "get_user_activity":
             return await self._glm_get_user_activity(ctx, args, debug_parts, show_debug)
+        if name == "get_bot_logs":
+            return _glm_get_bot_logs(args, debug_parts, show_debug)
         if name != "web_search":
             if show_debug:
                 debug_parts.append(f"tool={name or '?'}:unknown")
