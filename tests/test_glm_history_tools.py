@@ -234,6 +234,16 @@ class ToolRegistryTests(unittest.TestCase):
                                  "get_role_info", "react_to_message",
                                  "list_server_emoji"])
 
+    def test_enabled_tools_respects_disabled_setting(self):
+        from modules.copilot import _glm_enabled_tools, _GLM_TOOLS
+        self.assertEqual(len(_glm_enabled_tools({})), len(_GLM_TOOLS))
+        filtered = _glm_enabled_tools(
+            {"glm_tools_disabled": "web_search, react_to_message"})
+        names = [t["function"]["name"] for t in filtered]
+        self.assertNotIn("web_search", names)
+        self.assertNotIn("react_to_message", names)
+        self.assertIn("get_role_info", names)
+
 
 if __name__ == "__main__":
     unittest.main()

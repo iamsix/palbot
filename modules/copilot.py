@@ -350,6 +350,19 @@ _GLM_TOOLS = [_GLM_WEB_SEARCH_TOOL, _GLM_FETCH_URL_TOOL,
               _GLM_RECENT_ERRORS_TOOL, _GLM_ROLE_INFO_TOOL,
               _GLM_REACT_TOOL, _GLM_LIST_EMOJI_TOOL]
 
+
+def _glm_disabled_tools(settings: dict) -> set:
+    """Names listed in the glm_tools_disabled setting (empty = none)."""
+    return {n.strip() for n in
+            str(settings.get("glm_tools_disabled", "") or "").split(",")
+            if n.strip()}
+
+
+def _glm_enabled_tools(settings: dict) -> list:
+    """Tool schemas minus those named in the glm_tools_disabled setting."""
+    disabled = _glm_disabled_tools(settings)
+    return [t for t in _GLM_TOOLS if t["function"]["name"] not in disabled]
+
 # Boundary teaching for the tools, appended to the GLM system prompt only when
 # tools are enabled — static text, so the cached system prefix stays stable for
 # a given channel configuration.
@@ -1925,7 +1938,7 @@ RULES:
                         payload["reasoning_effort"] = "none"
 
                 if tools_on:
-                    payload["tools"] = _GLM_TOOLS
+                    payload["tools"] = _glm_enabled_tools(settings)
 
                 data, glm_usage = await self._glm_chat_with_tools(
                     ctx, payload, settings, debug_parts, show_debug)
