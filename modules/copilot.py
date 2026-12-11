@@ -228,10 +228,33 @@ _GLM_RECENT_ERRORS_TOOL = {
     },
 }
 
+_GLM_ROLE_INFO_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_role_info",
+        "description": "Resolve a Discord role in this server by ID or "
+                       "<@&...> mention and report its name and basic "
+                       "properties (position, member count, mentionable, "
+                       "managed, colour). The message archive stores no role "
+                       "names, so use this whenever a role mention or role ID "
+                       "comes up and the role's name is needed.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "who": {
+                    "type": "string",
+                    "description": "Role ID or <@&...> role mention",
+                },
+            },
+            "required": ["who"],
+        },
+    },
+}
+
 _GLM_TOOLS = [_GLM_WEB_SEARCH_TOOL, _GLM_FETCH_URL_TOOL,
               _GLM_SEARCH_HISTORY_TOOL, _GLM_QUERY_LOG_TOOL,
               _GLM_USER_ACTIVITY_TOOL, _GLM_BOT_LOGS_TOOL,
-              _GLM_RECENT_ERRORS_TOOL]
+              _GLM_RECENT_ERRORS_TOOL, _GLM_ROLE_INFO_TOOL]
 
 # Boundary teaching for the tools, appended to the GLM system prompt only when
 # tools are enabled — static text, so the cached system prefix stays stable for
@@ -250,7 +273,10 @@ _GLM_TOOLS_GUIDANCE = (
     "it tails the bot's own debug log (filter with a substring like 'ERROR' "
     "or 'Traceback'); analyze the records it returns before answering. For a "
     "cheap overview of what has been failing lately, call get_recent_errors "
-    "— grouped error counts from the same log tail, without the raw lines."
+    "— grouped error counts from the same log tail, without the raw lines. "
+    "When a role mention (<@&...>) or role ID comes up, call get_role_info "
+    "— the message archive stores no role names, so this is the only way to "
+    "learn what a role is called."
 )
 
 # get_bot_logs tool: the bot's own debug log, tailed from the end.
@@ -1448,6 +1474,42 @@ RULES:
             out = out[:self.GLM_TOOL_MAX_CHARS] + "\n... (truncated)"
         return out
 
+    async def _glm_get_role_info(self, ctx, args: dict,
+                                 debug_parts: list, show_debug: bool) -> str:
+        """Resolve a role ID or <@&...> mention to this server's role record.
+
+        The message archive stores no role names, so this is the only way the
+        model can learn what a role mention actually refers to.
+        """
+        who = str(args.get("who") or "").strip()
+        if not who:
+            if show_debug:
+                debug_parts.append("tool=get_role_info:missing_who")
+            return "Error: get_role_info requires a non-empty 'who' argument."
+        if ctx.guild is None:
+            return "Error: get_role_info is only available in a server channel."
+        if show_debug:
+            shown = who if len(who) <= 60 else who[:57] + "..."
+            debug_parts.append(f'tool=get_role_info:"{shown}"')
+        mention = re.fullmatch(r"<@&(\d+)>", who)
+        if mention:
+            role_id = int(mention.group(1))
+        elif who.isdigit():
+            role_id = int(who)
+        else:
+            return (f"Could not read a role ID from {who!r}. Pass a role ID "
+                    "or a <@&...> role mention.")
+        role = ctx.guild.get_role(role_id)
+        if role is None:
+            return (f"No role with id={role_id} in this server. It may have "
+                    "been deleted, or the ID may belong to a user or channel "
+                    "instead.")
+        colour = (f"#{role.colour.value:06x}"
+                  if role.colour and role.colour.value else "none")
+        return (f"role id={role_id}: {role.name} — position={role.position}, "
+                f"members={len(role.members)}, mentionable={role.mentionable}, "
+                f"managed={role.managed}, colour={colour}.")
+
     async def _glm_tool_result(self, ctx, tool_call: dict, settings: dict,
                                debug_parts: list, show_debug: bool) -> str:
         """Execute a single GLM tool call and return the tool-role content."""
@@ -1478,6 +1540,8 @@ RULES:
             return _glm_get_bot_logs(args, debug_parts, show_debug)
         if name == "get_recent_errors":
             return _glm_get_recent_errors(args, debug_parts, show_debug)
+        if name == "get_role_info":
+            return await self._glm_get_role_info(ctx, args, debug_parts, show_debug)
         if name != "web_search":
             if show_debug:
                 debug_parts.append(f"tool={name or '?'}:unknown")
