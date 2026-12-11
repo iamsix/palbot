@@ -9,6 +9,8 @@ autocomplete on the setting name. Bot Admin gated, same rule as
 !claiconfig.
 """
 
+import re
+
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -386,6 +388,157 @@ class _ToolSelect(discord.ui.Select):
             view=_ToolCardView(self.panel, name), ephemeral=True)
 
 
+def _parse_user_id(raw: str):
+    """Mention or bare snowflake -> int user ID, else None."""
+    raw = raw.strip()
+    m = re.fullmatch(r"<@!?(\d{17,20})>", raw)
+    if m:
+        return int(m.group(1))
+    if re.fullmatch(r"\d{17,20}", raw):
+        return int(raw)
+    return None
+
+
+async def _acl_card_text(panel, guild, include_list=False):
+    """Ephemeral card body for the AI access controls (server-wide scope)."""
+    enforced = await panel.cache.acl_is_enforced(panel.guild_id)
+    entries = await panel.cache.acl_list(panel.guild_id)
+    status = "🔒 ON — allowlist only" if enforced else "🔓 OFF — everyone"
+    text = (f"🔐 **AI access** (server-wide)\n"
+            f"Enforcement: **{status}**\n"
+            f"Allowlist: {len(entries)} user(s)")
+    if include_list:
+        if not entries:
+            text += "\n(empty allowlist)"
+        else:
+            lines = []
+            for entry in entries:
+                user = guild.get_member(entry["user_id"])
+                name = user.display_name if user else f"Unknown ({entry['user_id']})"
+                added_by = guild.get_member(entry["added_by"])
+                by = added_by.display_name if added_by else "Unknown"
+                lines.append(f"• **{name}** (added by {by})")
+            text += "\n" + "\n".join(lines)
+    return text
+
+
+class _AclUserModal(discord.ui.Modal):
+    """Add or remove one user from the server-wide AI allowlist."""
+
+    def __init__(self, panel, action):
+        verb = "add" if action == "add" else "remove"
+        super().__init__(title=f"AI allowlist: {verb} user"[:45])
+        self.panel = panel
+        self.action = action
+        self.add_item(discord.ui.TextInput(
+            label="User — mention or ID",
+            placeholder="e.g. @someone or 606249790522523668",
+            required=True, max_length=64))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        uid = _parse_user_id(self.children[0].value or "")
+        if uid is None:
+            await interaction.response.send_message(
+                "❌ Pass a mention like @someone or a bare user ID.",
+                ephemeral=True)
+            return
+        try:
+            member = await interaction.guild.fetch_member(uid)
+        except Exception:
+            member = None
+        if member is None:
+            await interaction.response.send_message(
+                f"❌ Could not find user {uid} in this server.", ephemeral=True)
+            return
+        if self.action == "add":
+            await self.panel.cache.acl_add(self.panel.guild_id, uid,
+                                           interaction.user.id)
+            msg = f"✅ Added **{member.display_name}** to the AI allowlist."
+        else:
+            await self.panel.cache.acl_remove(self.panel.guild_id, uid)
+            msg = f"❌ Removed **{member.display_name}** from the AI allowlist."
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+class _AclEnforceBtn(discord.ui.Button):
+    def __init__(self, card):
+        super().__init__(custom_id="aiconfig_acl_enforce")
+        self.card = card
+        self._sync_label()
+
+    def _sync_label(self):
+        enforced = self.card.enforced
+        self.label = f"{'🔒' if enforced else '🔓'} Enforce: {'ON' if enforced else 'OFF'}"
+        self.style = (discord.ButtonStyle.success if enforced
+                      else discord.ButtonStyle.secondary)
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.card.panel.cache.acl_set_enforced(
+            self.card.panel.guild_id, not self.card.enforced)
+        self.card.enforced = not self.card.enforced
+        self._sync_label()
+        await interaction.response.edit_message(
+            content=await _acl_card_text(self.card.panel, interaction.guild,
+                                         include_list=True),
+            view=self.card)
+
+
+class _AclListBtn(discord.ui.Button):
+    def __init__(self, card):
+        super().__init__(label="📋 List", custom_id="aiconfig_acl_list")
+        self.card = card
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(
+            content=await _acl_card_text(self.card.panel, interaction.guild,
+                                         include_list=True),
+            view=self.card)
+
+
+class _AclAddBtn(discord.ui.Button):
+    def __init__(self, card):
+        super().__init__(label="➕ Add user…", custom_id="aiconfig_acl_add")
+        self.card = card
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(
+            _AclUserModal(self.card.panel, "add"))
+
+
+class _AclRemoveBtn(discord.ui.Button):
+    def __init__(self, card):
+        super().__init__(label="➖ Remove…", custom_id="aiconfig_acl_remove")
+        self.card = card
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(
+            _AclUserModal(self.card.panel, "remove"))
+
+
+class _AclCardView(discord.ui.View):
+    def __init__(self, panel, enforced):
+        super().__init__(timeout=600)
+        self.panel = panel
+        self.enforced = enforced
+        self.add_item(_AclEnforceBtn(self))
+        self.add_item(_AclListBtn(self))
+        self.add_item(_AclAddBtn(self))
+        self.add_item(_AclRemoveBtn(self))
+
+
+class _AclButton(discord.ui.Button):
+    def __init__(self, panel):
+        super().__init__(label="🔐 AI access",
+                         style=discord.ButtonStyle.secondary)
+        self.panel = panel
+
+    async def callback(self, interaction: discord.Interaction):
+        enforced = await self.panel.cache.acl_is_enforced(self.panel.guild_id)
+        await interaction.response.send_message(
+            await _acl_card_text(self.panel, interaction.guild),
+            view=_AclCardView(self.panel, enforced), ephemeral=True)
+
+
 class _PanelView(discord.ui.View):
     def __init__(self, cache, guild_id, channel_id, settings, server_scope=False):
         super().__init__(timeout=600)
@@ -399,9 +552,10 @@ class _PanelView(discord.ui.View):
         self.add_item(_ScopeButton(self))
         for key, pretty in _TOGGLES[:4]:
             self.add_item(_ToggleButton(self, key, pretty))
-        # Row 2: the remaining toggles
+        # Row 2: the remaining toggles + AI access controls
         for key, pretty in _TOGGLES[4:]:
             self.add_item(_ToggleButton(self, key, pretty))
+        self.add_item(_AclButton(self))
         # Rows 3-4: settings groups and per-tool controls as menus
         self.settings_select = _SettingsSelect(self)
         self.tools_select = _ToolSelect(self)

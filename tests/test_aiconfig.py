@@ -3,16 +3,18 @@
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 from discord.ext import commands
 
 from modules.ai_cache import AICache, SETTINGS_SPEC
-from modules.aiconfig import (AIConfig, _GROUPS, _GroupModal, _HUMAN_LABELS,
-                              _PanelView, _TOGGLES, _TOOL_SUMMARIES,
-                              _ToolCardView, _field_placeholder,
-                              _fmt_current, _glm_settings_autocomplete,
+from modules.aiconfig import (AIConfig, _AclCardView, _AclUserModal, _GROUPS,
+                              _GroupModal, _HUMAN_LABELS, _PanelView, _TOGGLES,
+                              _TOOL_SUMMARIES, _ToolCardView,
+                              _field_placeholder, _fmt_current,
+                              _glm_settings_autocomplete,
                               _settings_autocomplete)
 
 
@@ -151,8 +153,8 @@ class PanelViewTests(unittest.IsolatedAsyncioTestCase):
         panel = await self._panel()
         buttons = [i for i in panel.children if isinstance(i, discord.ui.Button)]
         selects = [i for i in panel.children if isinstance(i, discord.ui.Select)]
-        # 1 scope + 6 toggles; groups and tools now live in menus
-        self.assertEqual(len(buttons), 7)
+        # 1 scope + 6 toggles + AI access; groups and tools live in menus
+        self.assertEqual(len(buttons), 8)
         self.assertEqual(len(selects), 2)
         self.assertEqual(panel.scope_id, 11)
 
@@ -260,6 +262,91 @@ class PanelViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("(default)", ph)
         # thinking budget untouched -> still at default
         self.assertIn("(default)", modal.children[1].placeholder)
+
+
+class AclPanelTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cache = AICache(os.path.join(self.tmp.name, "logs"))
+
+        async def _cleanup():
+            await self.cache.close()
+            self.tmp.cleanup()
+
+        self.addAsyncCleanup(_cleanup)
+        self.member = SimpleNamespace(id=606249790522523668,
+                                      display_name="Kpampus")
+        self.guild = SimpleNamespace(
+            id=1,
+            get_member=lambda uid: self.member if uid == self.member.id else None,
+            fetch_member=AsyncMock(return_value=self.member))
+
+    def _interaction(self):
+        interaction = mock_interaction()
+        interaction.guild = self.guild
+        interaction.user.id = 99
+        return interaction
+
+    async def _panel(self):
+        return _PanelView(self.cache, 1, 11, {})
+
+    async def test_acl_button_opens_access_card(self):
+        panel = await self._panel()
+        btn = next(i for i in panel.children
+                   if isinstance(i, discord.ui.Button) and "AI access" in i.label)
+        interaction = self._interaction()
+        await btn.callback(interaction)
+        interaction.response.send_message.assert_awaited_once()
+        text = interaction.response.send_message.await_args.args[0]
+        view = interaction.response.send_message.await_args.kwargs["view"]
+        self.assertIn("AI access", text)
+        self.assertIn("Enforcement", text)
+        self.assertIsInstance(view, _AclCardView)
+        self.assertEqual(len(view.children), 4)
+
+    async def test_enforce_toggle_flips_and_relabels(self):
+        panel = await self._panel()
+        card = _AclCardView(panel, False)
+        btn = card.children[0]
+        self.assertIn("OFF", btn.label)
+        interaction = self._interaction()
+        await btn.callback(interaction)
+        self.assertTrue(await self.cache.acl_is_enforced(1))
+        self.assertIn("ON", btn.label)
+        interaction.response.edit_message.assert_awaited_once()
+
+    async def test_add_and_remove_roundtrip(self):
+        panel = await self._panel()
+        add = _AclUserModal(panel, "add")
+        add.children[0]._value = f"<@{self.member.id}>"
+        interaction = self._interaction()
+        await add.on_submit(interaction)
+        self.assertTrue(await self.cache.acl_is_allowed(1, self.member.id))
+        self.assertIn("Added", interaction.response.send_message.await_args.args[0])
+        rm = _AclUserModal(panel, "remove")
+        rm.children[0]._value = str(self.member.id)
+        await rm.on_submit(interaction)
+        self.assertFalse(await self.cache.acl_is_allowed(1, self.member.id))
+        self.assertIn("Removed", interaction.response.send_message.await_args.args[0])
+
+    async def test_unparseable_user_rejected(self):
+        panel = await self._panel()
+        modal = _AclUserModal(panel, "add")
+        modal.children[0]._value = "nobody at all"
+        interaction = self._interaction()
+        await modal.on_submit(interaction)
+        self.assertIn("❌", interaction.response.send_message.await_args.args[0])
+        self.assertFalse(await self.cache.acl_is_allowed(1, self.member.id))
+
+    async def test_list_button_shows_member_names(self):
+        panel = await self._panel()
+        await self.cache.acl_add(1, self.member.id, 99)
+        card = _AclCardView(panel, True)
+        btn = next(i for i in card.children if "List" in i.label)
+        interaction = self._interaction()
+        await btn.callback(interaction)
+        text = interaction.response.edit_message.await_args.kwargs["content"]
+        self.assertIn("Kpampus", text)
 
 
 class GroupModalTests(unittest.IsolatedAsyncioTestCase):
