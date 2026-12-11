@@ -6,6 +6,8 @@ import json
 import re
 import time
 from datetime import datetime
+from bs4 import BeautifulSoup
+from curl_cffi.requests import AsyncSession as CurlAsyncSession
 from discord.ext import commands
 import discord
 try:
@@ -58,6 +60,28 @@ _GLM_WEB_SEARCH_TOOL = {
         },
     },
 }
+
+_GLM_FETCH_URL_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "fetch_url",
+        "description": "Fetch a specific http(s) URL and return its readable page "
+                       "text. Use when you need the full content of a known page, "
+                       "e.g. one returned by web_search, rather than its snippet.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "The http(s) URL to fetch",
+                },
+            },
+            "required": ["url"],
+        },
+    },
+}
+
+_GLM_TOOLS = [_GLM_WEB_SEARCH_TOOL, _GLM_FETCH_URL_TOOL]
 
 class Copilot(commands.Cog):
     DISCORD_EPOCH = 1420070400000  # Jan 1, 2015 in ms
@@ -475,28 +499,44 @@ class Copilot(commands.Cog):
             })
         return results
 
+    @staticmethod
+    def _extract_readable_text(page, max_chars: int) -> str:
+        """Pull readable text from a BeautifulSoup page."""
+        # Remove script, style, nav, header, footer elements
+        for tag in page(['script', 'style', 'nav', 'header', 'footer', 'aside', 'form', 'iframe']):
+            tag.decompose()
+
+        # Get text from article or main content, fall back to body
+        content = page.find('article') or page.find('main') or page.find('body')
+        if not content:
+            return ""
+
+        # Extract text and clean up whitespace
+        text = content.get_text(separator=' ', strip=True)
+        # Collapse multiple spaces/newlines
+        text = re.sub(r'\s+', ' ', text)
+        return text[:max_chars]
+
     async def fetch_page_text(self, url: str, max_chars: int = 4000) -> str:
-        """Fetch a URL and extract readable text content"""
+        """Fetch a URL and extract readable text content.
+
+        Tries curl_cffi with Chrome impersonation first — many origins 403
+        plain aiohttp even with browser-like headers (TLS fingerprinting).
+        Falls back to the shared aiohttp session helper.
+        """
+        try:
+            async with CurlAsyncSession() as session:
+                resp = await session.get(url, impersonate="chrome", timeout=15)
+                if resp.status_code == 200 and resp.text:
+                    return self._extract_readable_text(
+                        BeautifulSoup(resp.text, 'lxml'), max_chars)
+        except Exception as e:
+            self.bot.logger.debug(f"curl_cffi fetch failed for {url}: {e}")
         try:
             page = await self.bot.utils.bs_from_url(self.bot, url)
             if not page:
                 return ""
-
-            # Remove script, style, nav, header, footer elements
-            for tag in page(['script', 'style', 'nav', 'header', 'footer', 'aside', 'form', 'iframe']):
-                tag.decompose()
-
-            # Get text from article or main content, fall back to body
-            content = page.find('article') or page.find('main') or page.find('body')
-            if not content:
-                return ""
-
-            # Extract text and clean up whitespace
-            text = content.get_text(separator=' ', strip=True)
-            # Collapse multiple spaces/newlines
-            text = re.sub(r'\s+', ' ', text)
-
-            return text[:max_chars]
+            return self._extract_readable_text(page, max_chars)
         except Exception as e:
             self.bot.logger.debug(f"Failed to fetch {url}: {e}")
             return ""
@@ -777,14 +817,25 @@ RULES:
         """Execute a single GLM tool call and return the tool-role content."""
         function = tool_call.get("function") or {}
         name = function.get("name", "")
-        if name != "web_search":
-            if show_debug:
-                debug_parts.append(f"tool={name or '?'}:unknown")
-            return f"Error: unknown tool '{name}'."
         try:
             args = json.loads(function.get("arguments") or "{}")
         except (json.JSONDecodeError, TypeError, ValueError):
             args = {}
+        if name == "fetch_url":
+            url = str(args.get("url") or "").strip()
+            if not url.lower().startswith(("http://", "https://")):
+                if show_debug:
+                    debug_parts.append("tool=fetch_url:bad_url")
+                return "Error: fetch_url requires an absolute http(s) URL."
+            if show_debug:
+                shown = url if len(url) <= 60 else url[:57] + "..."
+                debug_parts.append(f'tool=fetch_url:"{shown}"')
+            text = await self.fetch_page_text(url, max_chars=6000)
+            return text or f"Error: could not fetch {url} (empty or non-200 response)."
+        if name != "web_search":
+            if show_debug:
+                debug_parts.append(f"tool={name or '?'}:unknown")
+            return f"Error: unknown tool '{name}'."
         query = str(args.get("query") or "").strip()
         if not query:
             if show_debug:
@@ -957,7 +1008,7 @@ RULES:
                         payload["reasoning_effort"] = "none"
 
                 if str(settings.get("glm_tools_enabled", "on")).lower() in ("on", "true", "yes", "1"):
-                    payload["tools"] = [_GLM_WEB_SEARCH_TOOL]
+                    payload["tools"] = _GLM_TOOLS
 
                 data, glm_usage = await self._glm_chat_with_tools(
                     ctx, payload, settings, debug_parts, show_debug)

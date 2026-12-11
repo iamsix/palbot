@@ -6,11 +6,12 @@ from unittest.mock import AsyncMock, Mock
 
 from modules.ai_cache import SETTINGS_SPEC
 from modules.context_gatherer import ContextGatherer
-from modules.copilot import Copilot, _GLM_WEB_SEARCH_TOOL
+from modules.copilot import Copilot, _GLM_TOOLS, _GLM_WEB_SEARCH_TOOL, _GLM_FETCH_URL_TOOL
 from modules.llm_providers import OpenAIProvider
 
 
-def tool_call_response(query="test query", call_id="call_1"):
+def tool_call_response(query="test query", call_id="call_1", name="web_search",
+                       arguments=None):
     return {
         "choices": [{
             "message": {
@@ -19,7 +20,11 @@ def tool_call_response(query="test query", call_id="call_1"):
                 "tool_calls": [{
                     "id": call_id,
                     "type": "function",
-                    "function": {"name": "web_search", "arguments": '{"query": "%s"}' % query},
+                    "function": {
+                        "name": name,
+                        "arguments": arguments if arguments is not None
+                        else '{"query": "%s"}' % query,
+                    },
                 }],
             },
             "finish_reason": "tool_calls",
@@ -74,6 +79,7 @@ class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
         self.cog.context_gatherer.gather_user_context = AsyncMock(return_value="")
         self.cog._web_search = AsyncMock(
             return_value="<web_search_results>[Source 1] t\nURL: u</web_search_results>")
+        self.cog.fetch_page_text = AsyncMock(return_value="Page text content")
 
     async def get_setting(self, guild_id, channel_id, key):
         return self.settings[key]
@@ -96,7 +102,9 @@ class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_tools_on_offers_web_search_schema(self):
         await self.run_glm()
         payload = self.cog.glm_provider.chat.call_args.args[0]
-        self.assertEqual(payload["tools"], [_GLM_WEB_SEARCH_TOOL])
+        self.assertEqual(payload["tools"], _GLM_TOOLS)
+        self.assertIn(_GLM_WEB_SEARCH_TOOL, payload["tools"])
+        self.assertIn(_GLM_FETCH_URL_TOOL, payload["tools"])
         self.cog._web_search.assert_not_awaited()
 
     async def test_tool_round_executes_search_and_returns_final_answer(self):
@@ -116,7 +124,7 @@ class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messages[3]["role"], "tool")
         self.assertEqual(messages[3]["tool_call_id"], "call_1")
         self.assertIn("Source 1", messages[3]["content"])
-        self.assertEqual(second_payload["tools"], [_GLM_WEB_SEARCH_TOOL])
+        self.assertEqual(second_payload["tools"], _GLM_TOOLS)
 
         output = self.ctx.send.call_args.args[0]
         self.assertIn("Final answer", output)
@@ -154,6 +162,46 @@ class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("x" * 61, output)
         # The full query still reaches the search helper.
         self.assertEqual(self.cog._web_search.await_args.args[1], long_query)
+
+    async def test_fetch_url_tool_round_trip(self):
+        self.cog.glm_provider.chat = AsyncMock(side_effect=[
+            tool_call_response(name="fetch_url",
+                               arguments='{"url": "https://example.invalid/page"}'),
+            text_response(),
+        ])
+        await self.run_glm()
+
+        self.cog.fetch_page_text.assert_awaited_once_with(
+            "https://example.invalid/page", max_chars=6000)
+        second_payload = self.cog.glm_provider.chat.call_args_list[1].args[0]
+        tool_msg = second_payload["messages"][3]
+        self.assertEqual(tool_msg["role"], "tool")
+        self.assertEqual(tool_msg["content"], "Page text content")
+        self.assertIn('tool=fetch_url:"https://example.invalid/page"',
+                      self.ctx.send.call_args.args[0])
+
+    async def test_fetch_url_rejects_non_http_url(self):
+        self.cog.glm_provider.chat = AsyncMock(side_effect=[
+            tool_call_response(name="fetch_url", arguments='{"url": "ftp://x/y"}'),
+            text_response(),
+        ])
+        await self.run_glm()
+        self.cog.fetch_page_text.assert_not_awaited()
+        second_payload = self.cog.glm_provider.chat.call_args_list[1].args[0]
+        self.assertIn("Error: fetch_url requires an absolute http(s) URL.",
+                      second_payload["messages"][3]["content"])
+        self.assertIn("tool=fetch_url:bad_url", self.ctx.send.call_args.args[0])
+
+    async def test_fetch_url_failure_returns_error_to_model(self):
+        self.cog.fetch_page_text = AsyncMock(return_value="")
+        self.cog.glm_provider.chat = AsyncMock(side_effect=[
+            tool_call_response(name="fetch_url",
+                               arguments='{"url": "https://example.invalid/404"}'),
+            text_response(),
+        ])
+        await self.run_glm()
+        second_payload = self.cog.glm_provider.chat.call_args_list[1].args[0]
+        self.assertIn("Error: could not fetch", second_payload["messages"][3]["content"])
 
     async def test_endpoint_without_tool_support_degrades_gracefully(self):
         self.cog.glm_provider.chat = AsyncMock(side_effect=[
