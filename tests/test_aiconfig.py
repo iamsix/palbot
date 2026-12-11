@@ -9,9 +9,10 @@ import discord
 from discord.ext import commands
 
 from modules.ai_cache import AICache, SETTINGS_SPEC
-from modules.aiconfig import (AIConfig, _GROUPS, _GroupModal, _PanelView,
-                              _TOGGLES, _field_placeholder, _fmt_current,
-                              _glm_settings_autocomplete, _settings_autocomplete)
+from modules.aiconfig import (AIConfig, _GROUPS, _GroupModal, _HUMAN_LABELS,
+                              _PanelView, _TOGGLES, _field_placeholder,
+                              _fmt_current, _glm_settings_autocomplete,
+                              _settings_autocomplete)
 
 
 def mock_interaction(guild_id=1, channel_id=11):
@@ -21,7 +22,15 @@ def mock_interaction(guild_id=1, channel_id=11):
     interaction.response.send_message = AsyncMock()
     interaction.response.edit_message = AsyncMock()
     interaction.response.send_modal = AsyncMock()
+    interaction.followup.send = AsyncMock()
     return interaction
+
+
+def all_sent_text(interaction):
+    """Every message text sent through response or followup."""
+    calls = list(interaction.response.send_message.await_args_list)
+    calls += list(interaction.followup.send.await_args_list)
+    return "\n".join(c.args[0] for c in calls if c.args)
 
 
 class RegistrationTests(unittest.IsolatedAsyncioTestCase):
@@ -113,6 +122,12 @@ class PanelCoverageTests(unittest.TestCase):
     def test_group_labels_unique(self):
         labels = [label for label, _t, _f in _GROUPS]
         self.assertEqual(len(labels), len(set(labels)))
+
+    def test_human_labels_cover_every_setting(self):
+        self.assertEqual(set(_HUMAN_LABELS), set(SETTINGS_SPEC))
+        for key, label in _HUMAN_LABELS.items():
+            self.assertLessEqual(len(label), 45, key)
+            self.assertNotEqual(label, key, f"{key} has no human label")
 
 
 class PanelViewTests(unittest.IsolatedAsyncioTestCase):
@@ -216,6 +231,14 @@ class GroupModalTests(unittest.IsolatedAsyncioTestCase):
         return _GroupModal(self.cache, 1, 11, "GLM model & output", fields,
                            settings or {})
 
+    async def test_modal_fields_use_human_labels(self):
+        modal = _GroupModal(self.cache, 1, 11, "GLM pricing ($/M tokens)",
+                            ("glm_price_input", "glm_price_output",
+                             "glm_price_cache"), {})
+        self.assertEqual([item.label for item in modal.children],
+                         ["Input $/M tokens", "Output $/M tokens",
+                          "Cache-read $/M tokens"])
+
     async def test_partial_form_changes_only_filled_fields(self):
         modal = self._modal()
         modal.children[0]._value = "2500"
@@ -279,9 +302,12 @@ class SlashConfigCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_show_all_lists_settings(self):
         interaction = mock_interaction()
         await self.cog._run_config(interaction, None, None, "AI Settings")
-        msg = interaction.response.send_message.await_args.args[0]
-        self.assertIn("AI Settings", msg)
-        self.assertIn("glm_model", msg)
+        text = all_sent_text(interaction)
+        self.assertIn("AI Settings", text)
+        self.assertIn("glm_model", text)
+        # descriptions explain what each setting controls
+        self.assertIn("`glm_model` — Model name to use for GLM responses", text)
+        self.assertIn("now:", text)
 
     async def test_set_setting(self):
         interaction = mock_interaction()
