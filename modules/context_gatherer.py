@@ -130,9 +130,17 @@ class ContextGatherer:
                 canon_nick = rows[0][0] or user.display_name
                 # Reverse to get chronological order (oldest first)
                 msgs = [f"{canon_nick}: {row[1]}" for row in reversed(rows)]
-                context_parts.append(f"Recent messages from {canon_nick}:\n" + "\n".join(msgs))
+                # Header carries the mention's display name (what the question
+                # says after resolve_mentions) plus the stable user_id, so
+                # query_message_log can filter by id — canon_nick is the
+                # username at first log and goes stale.
+                context_parts.append(
+                    f"Recent messages from {user.display_name} (user_id: {user.id}):\n"
+                    + "\n".join(msgs))
             else:
-                context_parts.append(f"No recent messages found for {user.display_name} in this channel.")
+                context_parts.append(
+                    f"No recent messages found for {user.display_name} "
+                    f"(user_id: {user.id}) in this channel.")
 
         return "\n\n".join(context_parts)
 

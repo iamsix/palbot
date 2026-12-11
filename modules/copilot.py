@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import regex
 import time
 from datetime import datetime
 from bs4 import BeautifulSoup
@@ -128,7 +129,13 @@ _GLM_QUERY_LOG_TOOL = {
                        "message_reactions(timestamp, snowflake, user_id, reaction "
                        "TEXT); user_nicks(timestamp, user_id, nick TEXT). "
                        "Message creation time in UTC ms: (snowflake >> 22) + "
-                       "1420070400000. Filter deleted = 0 for live messages. "
+                       "1420070400000; for relative ranges ('last year') filter "
+                       "snowflake >= ((strftime('%s','now') - <seconds_ago>) * "
+                       "1000 - 1420070400000) << 22. When the question names a "
+                       "user, prefer WHERE user_id = <id> over canon_nick LIKE — "
+                       "mentioned users' IDs are shown in the context, and "
+                       "canon_nick is the username at first log (may be stale). "
+                       "Filter deleted = 0 for live messages. "
                        "The archive only covers messages sent since the bot "
                        "started logging; use search_history for anything older. "
                        "Results capped at 50 rows; queries time out after 3s.",
@@ -894,6 +901,9 @@ RULES:
     # tool-result text for both history tools.
     GLM_LOG_ROW_CAP = 50
     GLM_LOG_TIMEOUT_S = 3.0
+    # Per-row REGEXP timeout: the progress handler can't interrupt inside a
+    # UDF call, so a catastrophic-backtracking pattern gets its own bound.
+    GLM_REGEX_TIMEOUT_S = 0.1
     GLM_TOOL_MAX_CHARS = 4000
 
     def _message_log_path(self, guild_id: int) -> str:
@@ -951,15 +961,6 @@ RULES:
             out = out[:self.GLM_TOOL_MAX_CHARS] + "\n... (truncated)"
         return f"total_results={total}; showing {len(lines)} most recent:\n{out}"
 
-    @staticmethod
-    def _glm_log_regexp(expr, item):
-        if item is None or not isinstance(item, str) or not isinstance(expr, str):
-            return None
-        try:
-            return 1 if re.compile(expr).search(item) else 0
-        except re.error:
-            return None
-
     async def _glm_query_message_log(self, ctx, args: dict,
                                      debug_parts: list, show_debug: bool) -> str:
         """Read-only SQL over the Logger cog's per-guild message archive."""
@@ -988,10 +989,26 @@ RULES:
             debug_parts.append(f'tool=query_message_log:"{shown}"')
         uri = "file:" + os.path.abspath(path).replace(os.sep, "/") + "?mode=ro"
         deadline = time.monotonic() + self.GLM_LOG_TIMEOUT_S
+        regexp_timeouts = []
+
+        def _regexp(expr, item):
+            # The `regex` module supports a per-call timeout (plain `re`
+            # does not), bounding catastrophic backtracking that the
+            # progress handler can never interrupt mid-UDF.
+            if item is None or not isinstance(item, str) or not isinstance(expr, str):
+                return None
+            try:
+                return 1 if regex.search(expr, item,
+                                         timeout=self.GLM_REGEX_TIMEOUT_S) else 0
+            except TimeoutError:
+                regexp_timeouts.append(1)
+                return None
+            except regex.error:
+                return None
+
         try:
             async with aiosqlite.connect(uri, uri=True) as conn:
-                await conn.create_function("REGEXP", 2, self._glm_log_regexp,
-                                           deterministic=True)
+                await conn.create_function("REGEXP", 2, _regexp)
                 await conn.set_progress_handler(
                     lambda: 0 if time.monotonic() < deadline else 1, 1000)
                 cursor = await conn.execute(sql)
@@ -1007,10 +1024,15 @@ RULES:
             if "interrupted" in msg.lower():
                 return f"Error: query exceeded the {self.GLM_LOG_TIMEOUT_S:g}s timeout; narrow it with LIMIT or a WHERE clause."
             return f"Error: query failed: {msg[:200]}"
+        timeout_note = ""
+        if regexp_timeouts:
+            timeout_note = (
+                f"\nNote: REGEXP timed out on {len(regexp_timeouts)} row(s) — "
+                "those rows count as non-matches; simplify the pattern or use LIKE.")
         truncated = len(rows) > self.GLM_LOG_ROW_CAP
         rows = rows[:self.GLM_LOG_ROW_CAP]
         if not rows:
-            return "Query returned no rows."
+            return "Query returned no rows." + timeout_note
         header = " | ".join(cols) if cols else ""
         body = "\n".join(
             " | ".join("" if v is None else (str(v)[:200] + ("..." if len(str(v)) > 200 else "")) for v in row)
@@ -1018,6 +1040,7 @@ RULES:
         out = f"{header}\n{body}" if header else body
         if truncated:
             out += f"\n... (capped at {self.GLM_LOG_ROW_CAP} rows)"
+        out += timeout_note
         if len(out) > self.GLM_TOOL_MAX_CHARS:
             out = out[:self.GLM_TOOL_MAX_CHARS] + "\n... (truncated)"
         return out
