@@ -21,7 +21,8 @@ try:
 except ImportError:
     HAS_PIL = False
 from modules.ai_cache import (AICache, SETTINGS_SPEC, SETTINGS_HELP,
-                              GLOBAL_SETTINGS, SECRET_SETTINGS)
+                              GLOBAL_SETTINGS, SECRET_SETTINGS,
+                              glm_pricing_from_settings)
 from modules.llm_providers import CopilotProvider, OpenAIProvider
 from modules.context_gatherer import ContextGatherer
 
@@ -1474,12 +1475,13 @@ RULES:
                 in_tok = usage.get("prompt_tokens", self.glm_provider.estimate_tokens(ask) + image_tokens)
                 out_tok = usage.get("completion_tokens", self.glm_provider.estimate_tokens(response_text))
                 elapsed = time.monotonic() - t0
-                cost = self.glm_provider.calculate_cost(model, in_tok, out_tok, 0)
+                pricing = glm_pricing_from_settings(settings)
+                cost = self.glm_provider.calculate_cost(model, in_tok, out_tok, 0, pricing=pricing)
 
                 await self.ai_cache.log_usage(
                     ctx.channel.id, ctx.guild.id, "glm",
                     in_tok, out_tok, model,
-                    cached_tokens=0
+                    cost_usd=cost, cached_tokens=0
                 )
 
                 if show_debug:
@@ -1619,12 +1621,13 @@ RULES:
                 in_tok = usage.get("prompt_tokens", self.glm_provider.estimate_tokens(ask) + image_tokens)
                 out_tok = usage.get("completion_tokens", self.glm_provider.estimate_tokens(response_text))
                 elapsed = time.monotonic() - t0
-                cost = self.glm_provider.calculate_cost(model, in_tok, out_tok, 0)
+                pricing = glm_pricing_from_settings(settings)
+                cost = self.glm_provider.calculate_cost(model, in_tok, out_tok, 0, pricing=pricing)
 
                 await self.ai_cache.log_usage(
                     ctx.channel.id, ctx.guild.id, "sglm",
                     in_tok, out_tok, model,
-                    cached_tokens=0
+                    cost_usd=cost, cached_tokens=0
                 )
 
                 if show_debug:

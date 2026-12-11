@@ -66,8 +66,15 @@ CREATE TABLE IF NOT EXISTS ai_acl_config (
 );
 """
 
+# Default $/M-token pricing for local GLM models (!glm/!sglm): electricity
+# cost on an RTX 4090 (~$2-3/M tokens). Prompt eval is ~4x faster than
+# generation, so input is cheaper than output. Override per guild/channel
+# with the glm_price_* settings below.
+GLM_DEFAULT_PRICING = (0.50, 3.00, 0.0)
+
 # Settings defaults and validation bounds
 # key: (default, min, max)  — min/max are None for string settings
+# Float bounds (e.g. glm_price_*) mark a setting as float-coerced.
 SETTINGS_SPEC = {
     "enabled":            ("on",  None, None),
     "context":            ("on",  None, None),
@@ -103,6 +110,9 @@ SETTINGS_SPEC = {
     "glm_recompact_raw_tokens": (6000, 500, 50000),
     "glm_max_compaction_input": (40000, 1000, 120000),
     "glm_system_prompt":      ("", None, None),
+    "glm_price_input":       (GLM_DEFAULT_PRICING[0], 0.0, 1000.0),
+    "glm_price_output":      (GLM_DEFAULT_PRICING[1], 0.0, 1000.0),
+    "glm_price_cache":       (GLM_DEFAULT_PRICING[2], 0.0, 1000.0),
 }
 
 # Settings that are stored guild-wide (channel_id=NULL), not per-channel
@@ -149,6 +159,9 @@ SETTINGS_HELP = {
     "glm_recompact_raw_tokens": "Overflow token threshold to trigger GLM recompaction (default 6000)",
     "glm_max_compaction_input": "Max tokens to send to GLM for compaction (default 40000, fits 64K context)",
     "glm_system_prompt":      "Custom system prompt for GLM (overrides default; empty = use built-in GLM prompt)",
+    "glm_price_input":        "$/M input tokens used to cost !glm/!sglm calls (default 0.50)",
+    "glm_price_output":       "$/M output tokens used to cost !glm/!sglm calls (default 3.00)",
+    "glm_price_cache":        "$/M cache-read tokens used to cost !glm/!sglm calls (default 0.00)",
 }
 
 # Hardcoded model pricing: (input $/M tokens, output $/M tokens, cache_read $/M tokens)
@@ -159,18 +172,45 @@ MODEL_PRICING = {
 DEFAULT_PRICING = (10.0, 30.0, 1.0)
 
 
+def _is_float_setting(spec_entry) -> bool:
+    """True if a SETTINGS_SPEC entry uses float bounds (e.g. glm_price_*)."""
+    return any(isinstance(v, float) for v in spec_entry)
+
+
+def glm_pricing_from_settings(settings: dict) -> tuple[float, float, float]:
+    """Resolve configured (input, output, cache-read) $/M-token pricing for
+    GLM calls from a resolved settings dict (AICache.get_all_settings).
+    Unset or invalid values fall back to GLM_DEFAULT_PRICING.
+    """
+    def _num(key: str, default: float) -> float:
+        try:
+            return float(settings.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    return (
+        _num("glm_price_input", GLM_DEFAULT_PRICING[0]),
+        _num("glm_price_output", GLM_DEFAULT_PRICING[1]),
+        _num("glm_price_cache", GLM_DEFAULT_PRICING[2]),
+    )
+
+
 def estimate_tokens(text: str) -> int:
     """Rough token count heuristic."""
     return int(len(text) / 4)
 
 
 def calculate_cost(model: str, input_tokens: int, output_tokens: int,
-                   cached_tokens: int = 0) -> float:
+                   cached_tokens: int = 0, pricing: tuple | None = None) -> float:
     """Calculate USD cost for an API call.
     cached_tokens are subtracted from input_tokens and charged at the
     discounted cache-read rate instead of the full input rate.
+    pricing: optional (input, output, cache-read) $/M-token override (e.g.
+    configured GLM rates); when omitted, rates are selected by model name.
     """
-    price_in, price_out, price_cache = MODEL_PRICING.get(model, DEFAULT_PRICING)
+    if pricing is None:
+        pricing = MODEL_PRICING.get(model, DEFAULT_PRICING)
+    price_in, price_out, price_cache = pricing
     uncached_in = max(0, input_tokens - cached_tokens)
     return (uncached_in * price_in + cached_tokens * price_cache +
             output_tokens * price_out) / 1_000_000
@@ -333,11 +373,17 @@ class AICache:
 
         # Validate
         if min_val is not None and max_val is not None:
-            # Numeric setting
-            try:
-                value = int(value)
-            except (ValueError, TypeError):
-                return False, f"`{key}` must be an integer."
+            # Numeric setting (float bounds mark a float setting, e.g. glm_price_*)
+            if _is_float_setting((default_val, min_val, max_val)):
+                try:
+                    value = float(value)
+                except (ValueError, TypeError):
+                    return False, f"`{key}` must be a number."
+            else:
+                try:
+                    value = int(value)
+                except (ValueError, TypeError):
+                    return False, f"`{key}` must be an integer."
             if value < min_val or value > max_val:
                 return False, f"`{key}` must be between {min_val} and {max_val}."
         else:
@@ -383,6 +429,8 @@ class AICache:
         default_val, min_val, max_val = SETTINGS_SPEC[key]
         if min_val is not None:
             try:
+                if _is_float_setting((default_val, min_val, max_val)):
+                    return float(raw)
                 return int(raw)
             except (ValueError, TypeError):
                 return default_val
@@ -456,10 +504,12 @@ class AICache:
     async def log_usage(self, channel_id: int, guild_id: int,
                         command: str, input_tokens: int, output_tokens: int,
                         model: str, cost_usd: float | None = None,
-                        cached_tokens: int = 0):
-        """Log a single API call."""
+                        cached_tokens: int = 0,
+                        pricing: tuple | None = None):
+        """Log a single API call. pricing: optional $/M-token rate override."""
         if cost_usd is None:
-            cost_usd = calculate_cost(model, input_tokens, output_tokens, cached_tokens)
+            cost_usd = calculate_cost(model, input_tokens, output_tokens, cached_tokens,
+                                      pricing=pricing)
         db = await self.get_db()
         await db.execute(
             """INSERT INTO usage_log

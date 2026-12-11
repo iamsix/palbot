@@ -10,7 +10,7 @@ from datetime import datetime
 
 from discord.ext import commands
 
-from modules.ai_cache import AICache
+from modules.ai_cache import AICache, glm_pricing_from_settings
 
 
 BOT_ADMIN_ROLE = "Bot Admin"
@@ -312,12 +312,16 @@ class Persona(commands.Cog):
                 out_tok = usage.get("completion_tokens", provider.estimate_tokens(response_text))
                 cached_tok = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
 
+                # GLM-based personas are billed at the configured GLM rates
+                pricing = (glm_pricing_from_settings(settings)
+                           if provider is copilot.glm_provider else None)
                 await copilot.ai_cache.log_usage(
                     ctx.channel.id, ctx.guild.id, f"clai-{persona_name}",
-                    in_tok, out_tok, model, cached_tokens=cached_tok)
+                    in_tok, out_tok, model, cached_tokens=cached_tok,
+                    pricing=pricing)
 
                 if show_debug:
-                    cost = provider.calculate_cost(model, in_tok, out_tok, cached_tok)
+                    cost = provider.calculate_cost(model, in_tok, out_tok, cached_tok, pricing=pricing)
                     copilot._add_usage_debug(debug_parts, usage, model, cost, elapsed, cached_tok)
 
             except Exception as e:

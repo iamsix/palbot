@@ -16,7 +16,7 @@ try:
 except ImportError:
     HAS_PIL = False
 
-from modules.ai_cache import AICache
+from modules.ai_cache import AICache, glm_pricing_from_settings
 
 
 class ContextGatherer:
@@ -339,6 +339,11 @@ Be detailed — this summary replaces the original messages and is the only reco
         if not compact_model:
             compact_model = settings["compact_model"]
 
+        # GLM compaction runs on the configured GLM model — price it with the
+        # configured GLM rates rather than the default per-MToken pricing.
+        pricing = (glm_pricing_from_settings(settings)
+                   if compact_model == settings.get("glm_model") else None)
+
         # Use provider-specific context limits if available, otherwise fall back to settings
         MAX_CONTEXT_TOKENS = getattr(self.provider, 'max_context_tokens', None) or settings.get("max_context_tokens", 20000)
         MAX_COMPACTION_INPUT = getattr(self.provider, 'max_compaction_input', None) or settings.get("max_compaction_input", 120000)
@@ -404,7 +409,7 @@ Be detailed — this summary replaces the original messages and is the only reco
                     await self.ai_cache.log_usage(
                         channel_id, guild_id, "compaction",
                         in_tok, out_tok, compact_model,
-                        cached_tokens=cached_comp)
+                        cached_tokens=cached_comp, pricing=pricing)
 
                     # Update cache
                     newest_older = older_msgs[-1][3]
@@ -479,7 +484,7 @@ Be detailed — this summary replaces the original messages and is the only reco
                 await self.ai_cache.log_usage(
                     channel_id, guild_id, "compaction",
                     in_tok, out_tok, compact_model,
-                    cached_tokens=cached_comp)
+                    cached_tokens=cached_comp, pricing=pricing)
 
                 # Store cache
                 newest_older = older_msgs[-1][3]

@@ -80,7 +80,8 @@ class OpenAIProvider(LLMProvider):
         model: str,
         input_tokens: int,
         output_tokens: int,
-        cached_tokens: int = 0
+        cached_tokens: int = 0,
+        pricing: tuple | None = None
     ) -> float:
         """Calculate API cost for a request.
 
@@ -89,11 +90,13 @@ class OpenAIProvider(LLMProvider):
             input_tokens: Number of input tokens
             output_tokens: Number of output tokens
             cached_tokens: Number of tokens from cache (discounted rate)
+            pricing: Optional (input, output, cache-read) $/M-token rate override
 
         Returns:
             float: Cost in USD
         """
-        return calculate_cost(model, input_tokens, output_tokens, cached_tokens)
+        return calculate_cost(model, input_tokens, output_tokens, cached_tokens,
+                              pricing=pricing)
 
     def __repr__(self):
         return (f"OpenAIProvider(base_url={self.base_url!r}, "
