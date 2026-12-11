@@ -10,9 +10,9 @@ from discord.ext import commands
 
 from modules.ai_cache import AICache, SETTINGS_SPEC
 from modules.aiconfig import (AIConfig, _GROUPS, _GroupModal, _HUMAN_LABELS,
-                              _PanelView, _TOGGLES, _ToolCardView,
-                              _field_placeholder, _fmt_current,
-                              _glm_settings_autocomplete,
+                              _PanelView, _TOGGLES, _TOOL_SUMMARIES,
+                              _ToolCardView, _field_placeholder,
+                              _fmt_current, _glm_settings_autocomplete,
                               _settings_autocomplete)
 
 
@@ -224,6 +224,17 @@ class PanelViewTests(unittest.IsolatedAsyncioTestCase):
         text = interaction.response.send_message.await_args.args[0]
         self.assertIn("**get_role_info**", text)
         self.assertIn("Currently: **on 🟢**", text)
+
+    async def test_tool_menu_descriptions_are_clean_summaries(self):
+        panel = await self._panel()
+        select = next(i for i in panel.children
+                      if getattr(i, "custom_id", None) == "aiconfig_tools")
+        self.assertEqual(len(select.options), len(_TOOL_SUMMARIES))
+        for option in select.options:
+            name = option.label.split(" · ")[0]
+            # Human summaries, never mid-word truncations of the schema text
+            self.assertEqual(option.description, _TOOL_SUMMARIES[name])
+            self.assertLessEqual(len(option.description), 100)
 
     async def test_tool_card_button_flips_disabled_list(self):
         panel = await self._panel()

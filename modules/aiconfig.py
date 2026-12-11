@@ -283,6 +283,30 @@ def _tool_description(name: str) -> str:
     return "Unknown tool."
 
 
+# Human one-line summaries for the tools menu (Discord caps select-option
+# descriptions at 100 chars; the schema descriptions get chopped mid-word).
+# The full schema description still rides on the tool card.
+_TOOL_SUMMARIES = {
+    "web_search": "Search the live web for current events and facts beyond the model's training.",
+    "fetch_url": "Fetch one http(s) URL and return its readable page text.",
+    "search_history": "Search every message ever sent in this Discord server, full history.",
+    "query_message_log": "Run a read-only SQL query against this server's logged message archive.",
+    "get_user_activity": "Resolve a person by name or mention and report their logged activity stats.",
+    "get_bot_logs": "Tail the bot's own debug log (logfiles/debug.log), optionally filtered.",
+    "get_recent_errors": "Grouped counts of recent ERROR and traceback records from the debug log.",
+    "get_role_info": "Name and properties of a server role, by ID or @&mention.",
+    "react_to_message": "Attach an emoji reaction to a message; capped at 2 per turn.",
+    "list_server_emoji": "List the server's custom emoji in react-ready <:name:id> form.",
+}
+
+
+def _clip(text: str, limit: int = 99) -> str:
+    """Truncate on a word boundary with an ellipsis, never mid-word."""
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0] + "…"
+
+
 def _card_text(panel, name: str) -> str:
     on = name not in _glm_disabled_tools(panel.settings)
     scope = "server-wide" if panel.server_scope else f"<#{panel.channel_id}>"
@@ -349,7 +373,8 @@ class _ToolSelect(discord.ui.Select):
         self.options = [
             discord.SelectOption(
                 label=f"{name} · {'ON 🟢' if name not in disabled else 'off ⚪️'}",
-                description=_tool_description(name)[:100],
+                description=_TOOL_SUMMARIES.get(
+                    name) or _clip(_tool_description(name)),
             )
             for name in (t["function"]["name"] for t in _GLM_TOOLS)
         ]
