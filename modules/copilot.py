@@ -37,6 +37,28 @@ async def _check_bot_admin(ctx) -> bool:
 
 _IMAGE_HINT = "\n\nImages from recent chat are included for visual context. Do NOT comment on, describe, or respond to images unless the user is clearly and specifically asking about an image. Focus on the text conversation."
 
+# Tool schema offered to GLM when glm_tools_enabled is on. Only one tool for now;
+# the loop in _glm_chat_with_tools dispatches by name.
+_GLM_WEB_SEARCH_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "web_search",
+        "description": "Search the web for current events, facts, or information "
+                       "that may be newer than your training. Returns search results "
+                       "with titles, URLs, and page content.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query describing what to look up",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
+
 class Copilot(commands.Cog):
     DISCORD_EPOCH = 1420070400000  # Jan 1, 2015 in ms
 
@@ -740,6 +762,110 @@ RULES:
         else:
             await ctx.send(output[:1980])
 
+    # Max web_search tool rounds per !glm invocation — the backend serves one
+    # sequence at a time, so keep the agentic loop short.
+    GLM_MAX_TOOL_ROUNDS = 2
+
+    @staticmethod
+    def _glm_tools_unsupported(error: Exception) -> bool:
+        """Heuristic: does this API error mean the endpoint lacks tool support?"""
+        text = str(error).lower()
+        return "tool" in text and any(code in text for code in ("400", "404", "415", "422", "501"))
+
+    async def _glm_tool_result(self, ctx, tool_call: dict, settings: dict,
+                               debug_parts: list, show_debug: bool) -> str:
+        """Execute a single GLM tool call and return the tool-role content."""
+        function = tool_call.get("function") or {}
+        name = function.get("name", "")
+        if name != "web_search":
+            return f"Error: unknown tool '{name}'."
+        try:
+            args = json.loads(function.get("arguments") or "{}")
+        except (json.JSONDecodeError, TypeError, ValueError):
+            args = {}
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return "Error: web_search requires a non-empty 'query' argument."
+        results = await self._web_search(ctx, query, settings, debug_parts, show_debug)
+        return results or "No search results found."
+
+    async def _glm_chat_with_tools(self, ctx, payload: dict, settings: dict,
+                                   debug_parts: list, show_debug: bool) -> tuple[dict, dict]:
+        """Send a GLM chat completion, executing any web_search tool calls.
+
+        Returns (final_response, cumulative_reported_usage). If the endpoint
+        rejects the tools parameter, the call is retried once without tools.
+        Tool rounds are capped at GLM_MAX_TOOL_ROUNDS; past the cap, pending
+        tool calls get a budget-exhausted note and one final tools-free call
+        forces a text answer.
+        """
+        has_tools = "tools" in payload
+        rounds = 0
+        usage_totals: dict = {}
+
+        def accumulate(response: dict):
+            usage = response.get("usage") or {}
+            if usage.get("prompt_tokens") or usage.get("completion_tokens"):
+                usage_totals["prompt_tokens"] = usage_totals.get("prompt_tokens", 0) + (usage.get("prompt_tokens") or 0)
+                usage_totals["completion_tokens"] = usage_totals.get("completion_tokens", 0) + (usage.get("completion_tokens") or 0)
+
+        while True:
+            try:
+                data = await self.glm_provider.chat(payload)
+            except Exception as e:
+                if has_tools and rounds == 0 and self._glm_tools_unsupported(e):
+                    payload.pop("tools", None)
+                    has_tools = False
+                    if show_debug:
+                        debug_parts.append("tools=unsupported")
+                    self.bot.logger.warning(f"GLM endpoint rejected tools; retrying without: {e}")
+                    continue
+                raise
+
+            accumulate(data)
+            message = data["choices"][0].get("message") or {}
+            tool_calls = message.get("tool_calls")
+            if not tool_calls:
+                return data, usage_totals
+
+            if rounds >= self.GLM_MAX_TOOL_ROUNDS:
+                # Budget exhausted: acknowledge the pending calls, then force a
+                # text answer with one final call that offers no tools.
+                payload["messages"].append({
+                    "role": "assistant",
+                    "content": message.get("content"),
+                    "tool_calls": tool_calls,
+                })
+                for tool_call in tool_calls:
+                    payload["messages"].append({
+                        "role": "tool",
+                        "tool_call_id": tool_call.get("id"),
+                        "content": "Tool budget exhausted for this turn. Answer now using the results gathered so far.",
+                    })
+                payload.pop("tools", None)
+                if show_debug:
+                    debug_parts.append(f"tools=budget_exhausted({rounds})")
+                final = await self.glm_provider.chat(payload)
+                accumulate(final)
+                return final, usage_totals
+
+            rounds += 1
+            # Echo the assistant's tool-call turn back, then append tool results.
+            payload["messages"].append({
+                "role": "assistant",
+                "content": message.get("content"),
+                "tool_calls": tool_calls,
+            })
+            for tool_call in tool_calls:
+                content = await self._glm_tool_result(ctx, tool_call, settings, debug_parts, show_debug)
+                payload["messages"].append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.get("id"),
+                    "content": content,
+                })
+            if show_debug:
+                debug_parts.append(f"tools={rounds}round")
+
     @commands.command()
     async def glm(self, ctx, *, ask: str):
         """Ask GLM with chat context and images (controlled by context/image_lookback)"""
@@ -822,15 +948,20 @@ RULES:
                     else:
                         payload["reasoning_effort"] = "none"
 
-                data = await self.glm_provider.chat(payload)
+                if str(settings.get("glm_tools_enabled", "on")).lower() in ("on", "true", "yes", "1"):
+                    payload["tools"] = [_GLM_WEB_SEARCH_TOOL]
+
+                data, glm_usage = await self._glm_chat_with_tools(
+                    ctx, payload, settings, debug_parts, show_debug)
 
                 # Get both content and reasoning_content
                 message = data["choices"][0]["message"]
                 response_text = message.get("content") or ""
                 reasoning_text = message.get("reasoning_content") or ""
 
-                # Log usage (even if response is empty — tokens were consumed)
-                usage = data.get("usage", {})
+                # Log usage (even if response is empty — tokens were consumed).
+                # glm_usage carries reported totals across all tool rounds.
+                usage = glm_usage or data.get("usage", {})
                 in_tok = usage.get("prompt_tokens", self.glm_provider.estimate_tokens(ask) + image_tokens)
                 out_tok = usage.get("completion_tokens", self.glm_provider.estimate_tokens(response_text))
                 elapsed = time.monotonic() - t0
@@ -1438,7 +1569,7 @@ RULES:
         embed.add_field(name="Chat", value=(
             "`!clai <question>` — Ask Claude (with channel context)\n"
             "`!sclai <question>` — Ask Claude with web search\n"
-            "`!glm <question>` — Ask GLM local model (with context)\n"
+            "`!glm <question>` — Ask GLM local model (context + web search tool)\n"
             "`!sglm <question>` — Ask GLM with web search"
         ), inline=False)
         embed.add_field(name="Config (Admin)", value=(

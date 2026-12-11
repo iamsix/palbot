@@ -1,0 +1,166 @@
+"""GLM web_search tool-calling loop: python -m unittest discover -s tests -p test_glm_tools.py."""
+
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from modules.ai_cache import SETTINGS_SPEC
+from modules.context_gatherer import ContextGatherer
+from modules.copilot import Copilot, _GLM_WEB_SEARCH_TOOL
+from modules.llm_providers import OpenAIProvider
+
+
+def tool_call_response(query="test query", call_id="call_1"):
+    return {
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": "web_search", "arguments": '{"query": "%s"}' % query},
+                }],
+            },
+            "finish_reason": "tool_calls",
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    }
+
+
+def text_response(text="Final answer"):
+    return {
+        "choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 8},
+    }
+
+
+class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.settings = {key: spec[0] for key, spec in SETTINGS_SPEC.items()}
+        self.settings.update(debug="on")
+        self.author = SimpleNamespace(id=3, display_name="Alice", roles=[])
+        self.message = SimpleNamespace(
+            author=self.author, content="!glm what's the news?",
+            attachments=[], embeds=[], mentions=[],
+        )
+        self.history = Mock(side_effect=self.iter_history)
+        self.ctx = SimpleNamespace(
+            guild=SimpleNamespace(id=1), author=self.author,
+            channel=SimpleNamespace(id=2, history=self.history, typing=AsyncMock()),
+            message=self.message, send=AsyncMock(), reply=AsyncMock(),
+        )
+        self.ctx.channel.typing = Mock(return_value=AsyncMock())
+        bot = SimpleNamespace(
+            user=SimpleNamespace(id=5, display_name="Palbot"),
+            logger=Mock(), is_owner=AsyncMock(return_value=True),
+        )
+        self.ctx.bot = bot
+        self.cog = Copilot.__new__(Copilot)
+        self.cog.bot = bot
+        self.cog.ai_cache = SimpleNamespace(
+            get_setting=AsyncMock(side_effect=self.get_setting),
+            get_all_settings=AsyncMock(return_value=self.settings),
+            get_user_prompt=AsyncMock(return_value=""),
+            log_usage=AsyncMock(),
+            acl_is_allowed=AsyncMock(return_value=False),
+            acl_is_enforced=AsyncMock(return_value=True),
+        )
+        self.cog.glm_provider = OpenAIProvider(bot)
+        self.cog.glm_provider.chat = AsyncMock(return_value=text_response())
+        self.cog.context_gatherer = ContextGatherer(
+            bot, self.cog.ai_cache, self.cog.glm_provider)
+        self.cog.context_gatherer._build_compacted_context = AsyncMock(return_value="")
+        self.cog.context_gatherer.gather_user_context = AsyncMock(return_value="")
+        self.cog._web_search = AsyncMock(
+            return_value="<web_search_results>[Source 1] t\nURL: u</web_search_results>")
+
+    async def get_setting(self, guild_id, channel_id, key):
+        return self.settings[key]
+
+    async def iter_history(self, *, limit, before):
+        return
+        yield  # pragma: no cover - makes this an async generator
+
+    async def run_glm(self):
+        await Copilot.glm.callback(self.cog, self.ctx, ask="what's the news?")
+
+    async def test_tools_off_sends_plain_payload(self):
+        self.settings["glm_tools_enabled"] = "off"
+        await self.run_glm()
+        self.cog.glm_provider.chat.assert_awaited_once()
+        payload = self.cog.glm_provider.chat.call_args.args[0]
+        self.assertNotIn("tools", payload)
+        self.cog._web_search.assert_not_awaited()
+
+    async def test_tools_on_offers_web_search_schema(self):
+        await self.run_glm()
+        payload = self.cog.glm_provider.chat.call_args.args[0]
+        self.assertEqual(payload["tools"], [_GLM_WEB_SEARCH_TOOL])
+        self.cog._web_search.assert_not_awaited()
+
+    async def test_tool_round_executes_search_and_returns_final_answer(self):
+        self.cog.glm_provider.chat = AsyncMock(
+            side_effect=[tool_call_response("palbot news"), text_response()])
+        await self.run_glm()
+
+        self.assertEqual(self.cog.glm_provider.chat.await_count, 2)
+        self.cog._web_search.assert_awaited_once()
+        search_ctx, search_query = self.cog._web_search.await_args.args[:2]
+        self.assertEqual(search_query, "palbot news")
+
+        second_payload = self.cog.glm_provider.chat.call_args_list[1].args[0]
+        messages = second_payload["messages"]
+        self.assertEqual(messages[2]["role"], "assistant")
+        self.assertEqual(messages[2]["tool_calls"][0]["id"], "call_1")
+        self.assertEqual(messages[3]["role"], "tool")
+        self.assertEqual(messages[3]["tool_call_id"], "call_1")
+        self.assertIn("Source 1", messages[3]["content"])
+        self.assertEqual(second_payload["tools"], [_GLM_WEB_SEARCH_TOOL])
+
+        output = self.ctx.send.call_args.args[0]
+        self.assertIn("Final answer", output)
+        # Usage logged covers both rounds (10+20 prompt, 5+8 completion).
+        usage_args = self.cog.ai_cache.log_usage.call_args.args
+        self.assertEqual(usage_args[3:5], (30, 13))
+
+    async def test_tool_budget_exhausted_forces_text_answer(self):
+        self.cog.glm_provider.chat = AsyncMock(side_effect=[
+            tool_call_response("q1", "call_1"),
+            tool_call_response("q2", "call_2"),
+            tool_call_response("q3", "call_3"),
+            text_response("Done"),
+        ])
+        await self.run_glm()
+
+        self.assertEqual(self.cog.glm_provider.chat.await_count, 4)
+        self.assertEqual(self.cog._web_search.await_count, 2)
+        final_payload = self.cog.glm_provider.chat.call_args_list[3].args[0]
+        self.assertNotIn("tools", final_payload)
+        tool_messages = [m for m in final_payload["messages"] if m.get("role") == "tool"]
+        self.assertEqual(len(tool_messages), 3)
+        self.assertIn("Tool budget exhausted", tool_messages[2]["content"])
+        self.assertIn("Done", self.ctx.send.call_args.args[0])
+
+    async def test_endpoint_without_tool_support_degrades_gracefully(self):
+        self.cog.glm_provider.chat = AsyncMock(side_effect=[
+            Exception("API error 400: unknown parameter 'tools'"),
+            text_response(),
+        ])
+        await self.run_glm()
+
+        self.assertEqual(self.cog.glm_provider.chat.await_count, 2)
+        second_payload = self.cog.glm_provider.chat.call_args_list[1].args[0]
+        self.assertNotIn("tools", second_payload)
+        self.assertIn("Final answer", self.ctx.send.call_args.args[0])
+        self.cog.bot.logger.warning.assert_called_once()
+
+    async def test_other_api_errors_propagate(self):
+        self.cog.glm_provider.chat = AsyncMock(
+            side_effect=Exception("API error 503: service unavailable"))
+        await self.run_glm()
+        self.assertIn("GLM command failed", self.ctx.send.call_args.args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
