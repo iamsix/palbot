@@ -357,7 +357,10 @@ _GLM_TOOLS_GUIDANCE = (
     "snowflake or nothing for the trigger message) — but only when a "
     "reaction says more than a reply would. If the server emoji you want has "
     "not appeared in any message, call list_server_emoji first to get its "
-    "<:name:id> form."
+    "<:name:id> form. Quote server emoji exactly as <:name:id>, <a:name:id>, "
+    "or the :name: shorthand — a malformed <name:id> with no leading colon "
+    "renders as literal text. react_to_message also accepts a bare emoji "
+    "name and resolves it against the server."
 )
 
 # get_bot_logs tool: the bot's own debug log, tailed from the end.
@@ -1628,8 +1631,21 @@ RULES:
         if show_debug:
             shown = emoji if len(emoji) <= 40 else emoji[:37] + "..."
             debug_parts.append(f"tool=react_to_message:{shown}")
+        # The model often quotes server emoji as :name: shorthand (or a bare
+        # name); resolve those against the server roster so either form works.
+        resolved = emoji
+        if not emoji.startswith("<"):
+            name = emoji.strip(":").strip()
+            if name and ":" not in name and name.isascii():
+                found = next((e for e in ctx.guild.emojis
+                              if e.name.lower() == name.lower()), None)
+                if found is None:
+                    return (f"No server emoji named '{name}'. Call "
+                            "list_server_emoji to see the names, or use a "
+                            "unicode emoji or exact <:name:id> form.")
+                resolved = f"<{'a' if found.animated else ''}:{found.name}:{found.id}>"
         try:
-            await message.add_reaction(emoji)
+            await message.add_reaction(resolved)
         except Exception as e:
             return (f"Could not add reaction {emoji!r} "
                     f"({type(e).__name__}: {str(e)[:120]}). Use a unicode "
