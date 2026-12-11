@@ -2,13 +2,14 @@ import aiohttp
 import aiosqlite
 import asyncio
 import base64
+import difflib
 import io
 import json
 import os
 import re
 import regex
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from bs4 import BeautifulSoup
 from curl_cffi.requests import AsyncSession as CurlAsyncSession
 from discord.ext import commands
@@ -152,8 +153,40 @@ _GLM_QUERY_LOG_TOOL = {
     },
 }
 
+_GLM_USER_ACTIVITY_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_user_activity",
+        "description": "Resolve a person by name, nickname, or @mention and "
+                       "return their activity stats from this server's logged "
+                       "message archive: message count, first/last seen, top "
+                       "channels, and a recent monthly histogram. Use for "
+                       "questions like 'how chatty is X' or 'what does X talk "
+                       "about'. Pass a name (e.g. 'racy gravy'), a display "
+                       "name, or a user ID/snowflake — the tool resolves "
+                       "identities internally (live members plus archive "
+                       "nicknames), so do NOT look up user IDs first. If the "
+                       "name is ambiguous it returns a candidate list; retry "
+                       "with the exact user ID from that list. Archive "
+                       "coverage starts when the bot began logging; for older "
+                       "history use search_history.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "who": {
+                    "type": "string",
+                    "description": "Name, nickname, @mention, or user ID of "
+                                   "the person to look up",
+                },
+            },
+            "required": ["who"],
+        },
+    },
+}
+
 _GLM_TOOLS = [_GLM_WEB_SEARCH_TOOL, _GLM_FETCH_URL_TOOL,
-              _GLM_SEARCH_HISTORY_TOOL, _GLM_QUERY_LOG_TOOL]
+              _GLM_SEARCH_HISTORY_TOOL, _GLM_QUERY_LOG_TOOL,
+              _GLM_USER_ACTIVITY_TOOL]
 
 # Boundary teaching for the tools, appended to the GLM system prompt only when
 # tools are enabled — static text, so the cached system prefix stays stable for
@@ -163,8 +196,11 @@ _GLM_TOOLS_GUIDANCE = (
     "compacted summary of this server's recent history plus recent raw messages. "
     "For messages older than that window, or exact quotes from anywhere in this "
     "server, use search_history. For counts or aggregates over the bot's logged "
-    "archive, use query_message_log. For current events or anything outside this "
-    "server, use web_search and fetch_url."
+    "archive, use query_message_log. For anything about a specific person's "
+    "activity in this server, call get_user_activity with their name directly — "
+    "it resolves names and nicknames to user IDs internally, so never run a "
+    "separate identity lookup first. For current events or anything outside "
+    "this server, use web_search and fetch_url."
 )
 
 class Copilot(commands.Cog):
@@ -1045,6 +1081,172 @@ RULES:
             out = out[:self.GLM_TOOL_MAX_CHARS] + "\n... (truncated)"
         return out
 
+    async def _glm_resolve_user(self, ctx, who: str):
+        """Resolve a freeform name/nick/mention to a user ID.
+
+        Returns (user_id, label) on a unique match, or (None, candidates)
+        where candidates is a list of (user_id, label) pairs for the model
+        to disambiguate in a follow-up call.
+        """
+        who = (who or "").strip()
+        mention = re.fullmatch(r"<@!?(\d+)>", who)
+        if mention:
+            return int(mention.group(1)), f"<@{mention.group(1)}>"
+        if who.isdigit():
+            return int(who), who
+        needle = who.lower()
+        matches = {}  # user_id -> (label, score)
+
+        def _score(name):
+            name = (name or "").lower()
+            if not name or not needle:
+                return 0
+            if name == needle:
+                return 3
+            if needle in name or name in needle:
+                return 2
+            return 1 if difflib.SequenceMatcher(None, needle, name).ratio() >= 0.75 else 0
+
+        def _consider(user_id, label):
+            if not user_id or not label:
+                return
+            s = _score(label)
+            if s and (user_id not in matches or s > matches[user_id][1]):
+                matches[user_id] = (label, s)
+
+        for mem in getattr(ctx.guild, "members", None) or []:
+            uid = getattr(mem, "id", None)
+            _consider(uid, getattr(mem, "display_name", None) or "")
+            _consider(uid, getattr(mem, "nick", None) or "")
+            _consider(uid, getattr(mem, "global_name", None) or "")
+            _consider(uid, getattr(mem, "name", None) or "")
+
+        # Archive nicknames cover members not in the local cache, and names
+        # the bot only ever saw under an old username.
+        path = self._message_log_path(ctx.guild.id)
+        if os.path.exists(path):
+            uri = "file:" + os.path.abspath(path).replace(os.sep, "/") + "?mode=ro"
+            try:
+                async with aiosqlite.connect(uri, uri=True) as conn:
+                    conn.row_factory = aiosqlite.Row
+                    deadline = time.monotonic() + self.GLM_LOG_TIMEOUT_S
+                    await conn.set_progress_handler(
+                        lambda: 0 if time.monotonic() < deadline else 1, 1000)
+                    cursor = await conn.execute(
+                        "SELECT user_id, canon_nick AS nick FROM users "
+                        "UNION SELECT user_id, nick FROM user_nicks")
+                    try:
+                        async for row in cursor:
+                            _consider(row["user_id"], row["nick"])
+                    finally:
+                        await cursor.close()
+            except Exception:
+                pass  # archive problems shouldn't block live-member matching
+
+        if not matches:
+            return None, []
+        best = max(s for _, (_, s) in matches.items())
+        top = [(uid, label) for uid, (label, s) in matches.items() if s == best]
+        if len(top) == 1:
+            return top[0][0], top[0][1]
+        exact = [(uid, label) for uid, (label, s) in matches.items() if s == 3]
+        if len(exact) == 1:
+            return exact[0][0], exact[0][1]
+        return None, sorted(top, key=lambda t: t[1])[:8]
+
+    @staticmethod
+    def _sf_to_date(sf):
+        if not sf:
+            return "?"
+        ts = ((sf >> 22) + 1420070400000) / 1000
+        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+
+    async def _glm_get_user_activity(self, ctx, args: dict,
+                                     debug_parts: list, show_debug: bool) -> str:
+        """Resolve a person by name and report their logged activity stats."""
+        who = str(args.get("who") or "").strip()
+        if not who:
+            if show_debug:
+                debug_parts.append("tool=get_user_activity:missing_who")
+            return "Error: get_user_activity requires a non-empty 'who' argument."
+        if ctx.guild is None:
+            return "Error: get_user_activity is only available in a server channel."
+        if show_debug:
+            shown = who if len(who) <= 60 else who[:57] + "..."
+            debug_parts.append(f'tool=get_user_activity:"{shown}"')
+        user_id, label = await self._glm_resolve_user(ctx, who)
+        if user_id is None:
+            if not label:
+                return (f"No server member or archived nickname matches {who!r}. "
+                        "Try the person's display name, or a user ID.")
+            listing = ", ".join(f"{lbl} (user_id={uid})" for uid, lbl in label)
+            return (f"Ambiguous match for {who!r}: {listing}. "
+                    "Retry with the exact user ID from this list.")
+        path = self._message_log_path(ctx.guild.id)
+        if not os.path.exists(path):
+            return (f"Resolved {who!r} to user_id={user_id}, but there is no "
+                    f"message log archive for this server yet ({path}).")
+        uri = "file:" + os.path.abspath(path).replace(os.sep, "/") + "?mode=ro"
+        deadline = time.monotonic() + self.GLM_LOG_TIMEOUT_S
+        try:
+            async with aiosqlite.connect(uri, uri=True) as conn:
+                await conn.set_progress_handler(
+                    lambda: 0 if time.monotonic() < deadline else 1, 1000)
+                cursor = await conn.execute(
+                    "SELECT COUNT(*), MIN(snowflake), MAX(snowflake) "
+                    "FROM messages WHERE user_id = ? AND deleted = 0",
+                    (user_id,))
+                try:
+                    count, first_sf, last_sf = await cursor.fetchone()
+                finally:
+                    await cursor.close()
+                cursor = await conn.execute(
+                    "SELECT c.name, COUNT(*) AS n FROM messages m "
+                    "JOIN channels c ON c.channel_id = m.channel_id "
+                    "WHERE m.user_id = ? AND m.deleted = 0 "
+                    "GROUP BY c.channel_id ORDER BY n DESC LIMIT 5",
+                    (user_id,))
+                try:
+                    channels = await cursor.fetchall()
+                finally:
+                    await cursor.close()
+                cursor = await conn.execute(
+                    "SELECT strftime('%Y-%m', ((snowflake >> 22) + 1420070400000) "
+                    "/ 1000, 'unixepoch') AS ym, COUNT(*) AS n "
+                    "FROM messages WHERE user_id = ? AND deleted = 0 "
+                    "GROUP BY ym ORDER BY ym DESC LIMIT 12",
+                    (user_id,))
+                try:
+                    months = await cursor.fetchall()
+                finally:
+                    await cursor.close()
+        except Exception as e:
+            if show_debug:
+                debug_parts.append(f"tool=get_user_activity:err({type(e).__name__})")
+            msg = str(e)
+            if "interrupted" in msg.lower():
+                return "Error: activity query exceeded the timeout; try again."
+            return f"Error: activity query failed: {msg[:200]}"
+        if not count:
+            return (f"user_id={user_id} ({label}): no logged messages in the "
+                    "archive (coverage starts when the bot began logging; use "
+                    "search_history for older history).")
+        out = (f"user_id={user_id} ({label}): {count} logged messages; "
+               f"first seen {self._sf_to_date(first_sf)}, "
+               f"last seen {self._sf_to_date(last_sf)}.")
+        if channels:
+            top = ", ".join(f"#{name} ({n})" for name, n in channels if name)
+            if top:
+                out += f"\nTop channels: {top}."
+        if months:
+            hist = ", ".join(f"{ym}: {n}" for ym, n in months)
+            out += f"\nMessages per month (recent first): {hist}."
+        out += ("\nNote: archive coverage starts when the bot began logging; "
+                "use search_history for anything older.")
+        if len(out) > self.GLM_TOOL_MAX_CHARS:
+            out = out[:self.GLM_TOOL_MAX_CHARS] + "\n... (truncated)"
+        return out
+
     async def _glm_tool_result(self, ctx, tool_call: dict, settings: dict,
                                debug_parts: list, show_debug: bool) -> str:
         """Execute a single GLM tool call and return the tool-role content."""
@@ -1069,6 +1271,8 @@ RULES:
             return await self._glm_search_history(ctx, args, debug_parts, show_debug)
         if name == "query_message_log":
             return await self._glm_query_message_log(ctx, args, debug_parts, show_debug)
+        if name == "get_user_activity":
+            return await self._glm_get_user_activity(ctx, args, debug_parts, show_debug)
         if name != "web_search":
             if show_debug:
                 debug_parts.append(f"tool={name or '?'}:unknown")
