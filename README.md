@@ -30,3 +30,19 @@ Admin debug output reports included image
 counts/estimates and budget omissions; API-reported usage takes precedence.
 Text-only requests keep their original string payload, and images are treated
 as background context unless the question specifically asks about them.
+
+## GLM web search tool
+
+With `glm_tools_enabled` on (default), `!glm` offers the model a native
+`web_search` tool through the OpenAI-compatible `tools` parameter. When the
+model calls it, the bot runs the same Brave (falling back to Google) search
+and page-fetch grounding as `!sglm` and feeds the results back as a tool
+message, up to `GLM_MAX_TOOL_ROUNDS` (2) tool rounds per invocation. After
+the cap, pending tool calls get a budget-exhausted note and one final
+tools-free call forces a text answer.
+
+The endpoint must support tool calling. If it rejects the `tools` parameter
+(HTTP 400/404/415/422/501 mentioning "tool"), `!glm` logs a debug note and
+retries once without tools. Turn the feature off per channel with
+`!glmconfig glm_tools_enabled off`. Search still respects `brave_api_key`
+(global) and `search_max_tokens`.
