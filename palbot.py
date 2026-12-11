@@ -44,9 +44,28 @@ class PalBot(commands.Bot):
         #  [0] = the bot's response Message obj
         #  [1] = Paginator (None if not paginating)
         self.recent_posts = self.utils.LimitedSizeDict(maxlen=10)
+        # module stem -> {"count": int, "last_error": str, "at": str}.
+        # Failures are recorded by setup_hook and the owner load/reload
+        # commands so !health can surface modules that never loaded, or
+        # keep failing to reload, without digging through stderr.
+        self.module_errors = {}
         
 
 
+
+    def note_module_failure(self, module: str, exc: BaseException) -> None:
+        """Record a module load/reload failure so !health can surface it."""
+        entry = self.module_errors.get(module) or {
+            "count": 0, "last_error": "", "at": ""}
+        entry["count"] += 1
+        entry["last_error"] = f"{type(exc).__name__}: {exc}"
+        entry["at"] = datetime.datetime.now(
+            datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        self.module_errors[module] = entry
+
+    def note_module_success(self, module: str) -> None:
+        """Clear the failure record for a module that loaded cleanly."""
+        self.module_errors.pop(module, None)
 
     async def setup_hook(self):
         try:
@@ -64,6 +83,7 @@ class PalBot(commands.Bot):
             try:
                 await self.load_extension("{}.{}".format(self.moddir,module.stem))
             except Exception as e:
+                self.note_module_failure(module.stem, e)
                 print(f'Failed to load cog {module}', file=sys.stderr)
                 traceback.print_exception(type(e), e, e.__traceback__, file=sys.stderr)
         if 'Chat' in self.cogs:

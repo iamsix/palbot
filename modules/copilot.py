@@ -213,9 +213,25 @@ _GLM_BOT_LOGS_TOOL = {
     },
 }
 
+_GLM_RECENT_ERRORS_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_recent_errors",
+        "description": "Summarize the bot's recent errors without the raw "
+                       "log: counts of ERROR/CRITICAL and traceback records "
+                       "in the tail of logfiles/debug.log, grouped by "
+                       "exception type, newest first. Use when someone asks "
+                       "what's broken or what errors the bot has hit lately; "
+                       "prefer this over get_bot_logs when you need the "
+                       "shape of the problem, not the full log lines.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+
 _GLM_TOOLS = [_GLM_WEB_SEARCH_TOOL, _GLM_FETCH_URL_TOOL,
               _GLM_SEARCH_HISTORY_TOOL, _GLM_QUERY_LOG_TOOL,
-              _GLM_USER_ACTIVITY_TOOL, _GLM_BOT_LOGS_TOOL]
+              _GLM_USER_ACTIVITY_TOOL, _GLM_BOT_LOGS_TOOL,
+              _GLM_RECENT_ERRORS_TOOL]
 
 # Boundary teaching for the tools, appended to the GLM system prompt only when
 # tools are enabled — static text, so the cached system prefix stays stable for
@@ -232,7 +248,9 @@ _GLM_TOOLS_GUIDANCE = (
     "this server, use web_search and fetch_url. When someone asks what went "
     "wrong, what the bot logged, or why a command failed, call get_bot_logs — "
     "it tails the bot's own debug log (filter with a substring like 'ERROR' "
-    "or 'Traceback'); analyze the records it returns before answering."
+    "or 'Traceback'); analyze the records it returns before answering. For a "
+    "cheap overview of what has been failing lately, call get_recent_errors "
+    "— grouped error counts from the same log tail, without the raw lines."
 )
 
 # get_bot_logs tool: the bot's own debug log, tailed from the end.
@@ -308,6 +326,80 @@ def _glm_get_bot_logs(args: dict, debug_parts: list, show_debug: bool) -> str:
     matched = f" matching '{filter_text}'" if filter_text else ""
     return (f"[{BOT_LOG_PATH}: showing {len(selected)} of {total} records"
             f"{matched}]\n{text}")
+
+
+# get_recent_errors tool: a grouped, context-cheap view of what's been
+# failing, built from the same log tail get_bot_logs reads.
+_ERROR_LEVEL_RE = re.compile(r"^\[[^\]]+\]\s+(ERROR|CRITICAL)\s")
+_TRACEBACK_MARK = "Traceback (most recent call last):"
+_LOG_LOC_RE = re.compile(r"^\[[^\]]+\]\s*")
+
+
+def _is_error_record(record: str) -> bool:
+    return bool(_ERROR_LEVEL_RE.match(record)) or _TRACEBACK_MARK in record
+
+
+def _classify_error_record(record: str) -> tuple[str, str]:
+    """Return (group_key, detail) for an error-looking log record.
+
+    group_key is the exception type for tracebacks, else the ERROR record's
+    message prefix; detail is the line shown in summaries.
+    """
+    if _TRACEBACK_MARK in record:
+        detail = ""
+        for line in record.splitlines():
+            if line and not line[0].isspace():
+                detail = line  # last non-indented line: the exception line
+        return (detail.split(":", 1)[0].strip() or "error", detail)
+    parts = record.split("] ", 2)
+    message = _LOG_LOC_RE.sub("", parts[2]) if len(parts) == 3 else record
+    return (message.split(":", 1)[0].strip()[:60] or "error", message)
+
+
+def _group_recent_errors(max_groups: int = 8) -> tuple[list, int]:
+    """Return ([(group_key, count, latest_ts, latest_detail)], n_error_records)
+    for error/traceback records in the recent log tail, newest first."""
+    records, _total = _read_bot_log_records(None)
+    groups: dict[str, list] = {}
+    order: list[str] = []
+    n_errors = 0
+    for record in reversed(records):
+        if not _is_error_record(record):
+            continue
+        n_errors += 1
+        key, detail = _classify_error_record(record)
+        ts = record[1:20]
+        if key not in groups:
+            groups[key] = [0, ts, detail]
+            order.append(key)
+        groups[key][0] += 1
+    ranked = list(order)
+    # Newest group first: by latest timestamp, ties broken by count.
+    ranked.sort(key=lambda k: (groups[k][1], groups[k][0]), reverse=True)
+    summary = [(k, groups[k][0], groups[k][1], groups[k][2])
+               for k in ranked[:max_groups]]
+    return summary, n_errors
+
+
+def _summarize_recent_errors(max_groups: int = 8) -> str:
+    """Format _group_recent_errors for the LLM tool loop."""
+    summary, n_errors = _group_recent_errors(max_groups)
+    if not n_errors:
+        return (f"No ERROR/CRITICAL or traceback records in the recent tail "
+                f"of {BOT_LOG_PATH}.")
+    lines = [f"[{BOT_LOG_PATH} tail: {n_errors} error/traceback records, "
+             f"{len(summary)} type(s) shown]"]
+    for key, count, ts, detail in summary:
+        lines.append(f"{key} ({count}x, latest {ts}): {detail[:200]}")
+    return "\n".join(lines)
+
+
+def _glm_get_recent_errors(args: dict, debug_parts: list,
+                           show_debug: bool) -> str:
+    """get_recent_errors tool handler: grouped error summary of the log tail."""
+    if show_debug:
+        debug_parts.append("tool=get_recent_errors")
+    return _summarize_recent_errors()
 
 class Copilot(commands.Cog):
     DISCORD_EPOCH = 1420070400000  # Jan 1, 2015 in ms
@@ -1384,6 +1476,8 @@ RULES:
             return await self._glm_get_user_activity(ctx, args, debug_parts, show_debug)
         if name == "get_bot_logs":
             return _glm_get_bot_logs(args, debug_parts, show_debug)
+        if name == "get_recent_errors":
+            return _glm_get_recent_errors(args, debug_parts, show_debug)
         if name != "web_search":
             if show_debug:
                 debug_parts.append(f"tool={name or '?'}:unknown")
