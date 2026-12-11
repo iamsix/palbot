@@ -228,7 +228,8 @@ class ToolRegistryTests(unittest.TestCase):
         self.assertIn(_GLM_SEARCH_HISTORY_TOOL, _GLM_TOOLS)
         self.assertIn(_GLM_QUERY_LOG_TOOL, _GLM_TOOLS)
         names = [t["function"]["name"] for t in _GLM_TOOLS]
-        self.assertEqual(names, ["web_search", "fetch_url", "search_history", "query_message_log"])
+        self.assertEqual(names, ["web_search", "fetch_url", "search_history",
+                                 "query_message_log", "get_user_activity"])
 
 
 if __name__ == "__main__":
