@@ -49,7 +49,8 @@ class LLMProvider(ABC):
         model: str,
         input_tokens: int,
         output_tokens: int,
-        cached_tokens: int = 0
+        cached_tokens: int = 0,
+        pricing: tuple | None = None
     ) -> float:
         """Calculate API cost for a request.
 
@@ -58,6 +59,7 @@ class LLMProvider(ABC):
             input_tokens: Number of input tokens
             output_tokens: Number of output tokens
             cached_tokens: Number of tokens from cache (discounted rate)
+            pricing: Optional (input, output, cache-read) $/M-token rate override
 
         Returns:
             float: Cost in USD
@@ -82,7 +84,8 @@ def calculate_cost(
     model: str,
     input_tokens: int,
     output_tokens: int,
-    cached_tokens: int = 0
+    cached_tokens: int = 0,
+    pricing: tuple | None = None
 ) -> float:
     """Calculate USD cost for an API call.
 
@@ -91,22 +94,29 @@ def calculate_cost(
         input_tokens: Number of input tokens
         output_tokens: Number of output tokens
         cached_tokens: Number of tokens from cache (discounted rate)
+        pricing: Optional (input, output, cache-read) $/M-token rate override;
+            takes precedence over model-name matching
 
     Returns:
         float: Cost in USD
     """
-    # Default pricing (fallback)
-    price_in, price_out, price_cache = 10.0, 30.0, 1.0
+    if pricing is not None:
+        # Explicit pricing override (e.g. configured GLM rates) wins over
+        # model-name matching
+        price_in, price_out, price_cache = pricing
+    else:
+        # Default pricing (fallback)
+        price_in, price_out, price_cache = 10.0, 30.0, 1.0
 
-    # Provider-specific pricing
-    if model.startswith("claude-opus"):
-        price_in, price_out, price_cache = 5.0, 25.0, 0.50
-    elif model.startswith("claude-sonnet"):
-        price_in, price_out, price_cache = 3.0, 15.0, 0.30
-    elif "glm" in model.lower() or "gemma" in model.lower():
-        # Local LLM on RTX 4090: ~$2-3/M tokens electricity cost
-        # Prompt eval is ~4x faster than generation, so input is cheaper
-        price_in, price_out, price_cache = 0.50, 3.00, 0.0
+        # Provider-specific pricing
+        if model.startswith("claude-opus"):
+            price_in, price_out, price_cache = 5.0, 25.0, 0.50
+        elif model.startswith("claude-sonnet"):
+            price_in, price_out, price_cache = 3.0, 15.0, 0.30
+        elif "glm" in model.lower() or "gemma" in model.lower():
+            # Local LLM on RTX 4090: ~$2-3/M tokens electricity cost
+            # Prompt eval is ~4x faster than generation, so input is cheaper
+            price_in, price_out, price_cache = 0.50, 3.00, 0.0
 
     uncached_in = max(0, input_tokens - cached_tokens)
     return (uncached_in * price_in + cached_tokens * price_cache +
