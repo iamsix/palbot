@@ -112,6 +112,13 @@ class PalBot(commands.Bot):
             self.recent_posts.pop(message.id)
                 
     async def on_message_edit(self, before, after):
+        # Discord fires MESSAGE_UPDATE when link-preview embeds resolve on an
+        # already-sent message. The content is unchanged, so there is nothing
+        # to re-run (a URL inside a !command message would otherwise invoke
+        # the command again for every preview event) and nothing to re-track.
+        if before.content == after.content:
+            return
+
         # Check if this was a tracked message (bot already responded)
         if before.id in self.recent_posts:
             bot_msg, pg = self.recent_posts[before.id]
