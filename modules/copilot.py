@@ -1,14 +1,17 @@
 import aiohttp
+import aiosqlite
 import asyncio
 import base64
 import io
 import json
+import os
 import re
 import time
 from datetime import datetime
 from bs4 import BeautifulSoup
 from curl_cffi.requests import AsyncSession as CurlAsyncSession
 from discord.ext import commands
+from discord.http import Route
 import discord
 try:
     from PIL import Image
@@ -39,7 +42,7 @@ async def _check_bot_admin(ctx) -> bool:
 
 _IMAGE_HINT = "\n\nImages from recent chat are included for visual context. Do NOT comment on, describe, or respond to images unless the user is clearly and specifically asking about an image. Focus on the text conversation."
 
-# Tool schema offered to GLM when glm_tools_enabled is on. Only one tool for now;
+# Tool schemas offered to GLM when glm_tools_enabled is on;
 # the loop in _glm_chat_with_tools dispatches by name.
 _GLM_WEB_SEARCH_TOOL = {
     "type": "function",
@@ -81,7 +84,81 @@ _GLM_FETCH_URL_TOOL = {
     },
 }
 
-_GLM_TOOLS = [_GLM_WEB_SEARCH_TOOL, _GLM_FETCH_URL_TOOL]
+_GLM_SEARCH_HISTORY_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "search_history",
+        "description": "Search every message ever sent in this Discord server "
+                       "(guild-wide, full history) via Discord's search index. "
+                       "Use when the question is about something said or decided "
+                       "in the server that may predate the injected context — "
+                       "older discussions, exact quotes, or past decisions. "
+                       "Returns matching messages with timestamps, authors, and "
+                       "channels. For counts/aggregates over the bot's logged "
+                       "archive (e.g. 'how often did X mention Y'), prefer "
+                       "query_message_log.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search terms for message content (Discord "
+                                   "search syntax supported, e.g. quoted phrases)",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+_GLM_QUERY_LOG_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "query_message_log",
+        "description": "Run a read-only SQL query (single SELECT/WITH statement) "
+                       "against this server's logged message archive (SQLite). "
+                       "Use for counts and aggregates the search tool can't "
+                       "express, e.g. 'how many times did user X mention topic Y'. "
+                       "Tables: messages(snowflake INTEGER PRIMARY KEY, user_id, "
+                       "channel_id, message TEXT, attachments TEXT, reference_id, "
+                       "deleted BOOLEAN, ephemeral BOOLEAN); users(user_id INTEGER "
+                       "PRIMARY KEY, canon_nick TEXT, is_bot BOOLEAN); "
+                       "channels(channel_id INTEGER PRIMARY KEY, guild, name TEXT, "
+                       "flags TEXT); message_mentions(snowflake, user_id); "
+                       "message_reactions(timestamp, snowflake, user_id, reaction "
+                       "TEXT); user_nicks(timestamp, user_id, nick TEXT). "
+                       "Message creation time in UTC ms: (snowflake >> 22) + "
+                       "1420070400000. Filter deleted = 0 for live messages. "
+                       "The archive only covers messages sent since the bot "
+                       "started logging; use search_history for anything older. "
+                       "Results capped at 50 rows; queries time out after 3s.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "sql": {
+                    "type": "string",
+                    "description": "A single read-only SQL statement",
+                },
+            },
+            "required": ["sql"],
+        },
+    },
+}
+
+_GLM_TOOLS = [_GLM_WEB_SEARCH_TOOL, _GLM_FETCH_URL_TOOL,
+              _GLM_SEARCH_HISTORY_TOOL, _GLM_QUERY_LOG_TOOL]
+
+# Boundary teaching for the tools, appended to the GLM system prompt only when
+# tools are enabled — static text, so the cached system prefix stays stable for
+# a given channel configuration.
+_GLM_TOOLS_GUIDANCE = (
+    "\n\nTool guidance: the injected conversation context already includes a "
+    "compacted summary of this server's recent history plus recent raw messages. "
+    "For messages older than that window, or exact quotes from anywhere in this "
+    "server, use search_history. For counts or aggregates over the bot's logged "
+    "archive, use query_message_log. For current events or anything outside this "
+    "server, use web_search and fetch_url."
+)
 
 class Copilot(commands.Cog):
     DISCORD_EPOCH = 1420070400000  # Jan 1, 2015 in ms
@@ -812,6 +889,139 @@ RULES:
         text = str(error).lower()
         return "tool" in text and any(code in text for code in ("400", "404", "415", "422", "501"))
 
+    # query_message_log guardrails: read-only SQLite connection, single
+    # statement, row cap, and a hard query timeout. GLM_TOOL_MAX_CHARS caps
+    # tool-result text for both history tools.
+    GLM_LOG_ROW_CAP = 50
+    GLM_LOG_TIMEOUT_S = 3.0
+    GLM_TOOL_MAX_CHARS = 4000
+
+    def _message_log_path(self, guild_id: int) -> str:
+        # Same per-guild archive the Logger cog writes to.
+        return os.path.join("logfiles", f"guild_{guild_id}_log.sqlite")
+
+    async def _glm_search_history(self, ctx, args: dict,
+                                  debug_parts: list, show_debug: bool) -> str:
+        """Guild-wide Discord message search via the REST search endpoint."""
+        query = str(args.get("query") or "").strip()
+        if not query:
+            if show_debug:
+                debug_parts.append("tool=search_history:missing_query")
+            return "Error: search_history requires a non-empty 'query' argument."
+        if ctx.guild is None:
+            return "Error: search_history is only available in a server channel."
+        if show_debug:
+            shown = query if len(query) <= 60 else query[:57] + "..."
+            debug_parts.append(f'tool=search_history:"{shown}"')
+        route = Route("GET", "/guilds/{guild_id}/messages/search", guild_id=ctx.guild.id)
+        try:
+            data = await self.bot.http.request(
+                route, params={"content": query[:1024], "limit": 25})
+        except Exception as e:
+            if show_debug:
+                debug_parts.append(f"tool=search_history:err({type(e).__name__})")
+            self.bot.logger.warning(f"search_history failed: {e}")
+            return "Error: Discord message search failed; try rephrasing or use query_message_log."
+        # 202 = guild index still warming up; body carries retry_after.
+        if isinstance(data, dict) and data.get("code") == 110000:
+            return ("Search index not ready for this server yet "
+                    f"(retry_after={data.get('retry_after', 2)}s); "
+                    "try query_message_log or answer from context.")
+        messages = data.get("messages") if isinstance(data, dict) else None
+        # Search returns a nested array (context groups); flatten defensively.
+        flat = [m for group in (messages or []) for m in (group if isinstance(group, list) else [group])]
+        total = data.get("total_results", len(flat)) if isinstance(data, dict) else len(flat)
+        if not flat:
+            return f"No messages matched {query!r} (total_results={total})."
+        guild = ctx.guild
+        lines = []
+        for msg in flat[:25]:
+            ts = str(msg.get("timestamp") or "")[:16].replace("T", " ")
+            author = msg.get("author") or {}
+            member = guild.get_member(int(author.get("id", 0))) if author.get("id") else None
+            name = member.display_name if member else (author.get("global_name") or author.get("username") or "unknown")
+            chan = guild.get_channel(msg.get("channel_id", 0))
+            where = f"#{chan.name}" if chan else f"channel:{msg.get('channel_id')}"
+            content = str(msg.get("content") or "").replace("\n", " ")
+            if len(content) > 300:
+                content = content[:297] + "..."
+            lines.append(f"[{ts} UTC] {name} in {where}: {content}")
+        out = "\n".join(lines)
+        if len(out) > self.GLM_TOOL_MAX_CHARS:
+            out = out[:self.GLM_TOOL_MAX_CHARS] + "\n... (truncated)"
+        return f"total_results={total}; showing {len(lines)} most recent:\n{out}"
+
+    @staticmethod
+    def _glm_log_regexp(expr, item):
+        if item is None or not isinstance(item, str) or not isinstance(expr, str):
+            return None
+        try:
+            return 1 if re.compile(expr).search(item) else 0
+        except re.error:
+            return None
+
+    async def _glm_query_message_log(self, ctx, args: dict,
+                                     debug_parts: list, show_debug: bool) -> str:
+        """Read-only SQL over the Logger cog's per-guild message archive."""
+        sql = str(args.get("sql") or "").strip()
+        if not sql:
+            if show_debug:
+                debug_parts.append("tool=query_message_log:missing_sql")
+            return "Error: query_message_log requires a non-empty 'sql' argument."
+        if ctx.guild is None:
+            return "Error: query_message_log is only available in a server channel."
+        # Single read-only statement only; aiosqlite also rejects multi-statement
+        # executes, and the connection is opened mode=ro so writes fail at the
+        # SQLite level regardless.
+        head = sql.lstrip().split(None, 1)[0].lower() if sql.split() else ""
+        if head not in ("select", "with"):
+            if show_debug:
+                debug_parts.append(f"tool=query_message_log:rejected({head or '?'})")
+            return "Error: query_message_log only allows a single SELECT or WITH statement."
+        path = self._message_log_path(ctx.guild.id)
+        if not os.path.exists(path):
+            return (f"No message log archive for this server yet ({path}). "
+                    "The Logger cog archives messages from when the bot started "
+                    "running; use search_history for older history.")
+        if show_debug:
+            shown = sql if len(sql) <= 60 else sql[:57] + "..."
+            debug_parts.append(f'tool=query_message_log:"{shown}"')
+        uri = "file:" + os.path.abspath(path).replace(os.sep, "/") + "?mode=ro"
+        deadline = time.monotonic() + self.GLM_LOG_TIMEOUT_S
+        try:
+            async with aiosqlite.connect(uri, uri=True) as conn:
+                await conn.create_function("REGEXP", 2, self._glm_log_regexp,
+                                           deterministic=True)
+                await conn.set_progress_handler(
+                    lambda: 0 if time.monotonic() < deadline else 1, 1000)
+                cursor = await conn.execute(sql)
+                try:
+                    rows = await cursor.fetchmany(self.GLM_LOG_ROW_CAP + 1)
+                    cols = [d[0] for d in (cursor.description or [])]
+                finally:
+                    await cursor.close()
+        except Exception as e:
+            if show_debug:
+                debug_parts.append(f"tool=query_message_log:err({type(e).__name__})")
+            msg = str(e)
+            if "interrupted" in msg.lower():
+                return f"Error: query exceeded the {self.GLM_LOG_TIMEOUT_S:g}s timeout; narrow it with LIMIT or a WHERE clause."
+            return f"Error: query failed: {msg[:200]}"
+        truncated = len(rows) > self.GLM_LOG_ROW_CAP
+        rows = rows[:self.GLM_LOG_ROW_CAP]
+        if not rows:
+            return "Query returned no rows."
+        header = " | ".join(cols) if cols else ""
+        body = "\n".join(
+            " | ".join("" if v is None else (str(v)[:200] + ("..." if len(str(v)) > 200 else "")) for v in row)
+            for row in rows)
+        out = f"{header}\n{body}" if header else body
+        if truncated:
+            out += f"\n... (capped at {self.GLM_LOG_ROW_CAP} rows)"
+        if len(out) > self.GLM_TOOL_MAX_CHARS:
+            out = out[:self.GLM_TOOL_MAX_CHARS] + "\n... (truncated)"
+        return out
+
     async def _glm_tool_result(self, ctx, tool_call: dict, settings: dict,
                                debug_parts: list, show_debug: bool) -> str:
         """Execute a single GLM tool call and return the tool-role content."""
@@ -832,6 +1042,10 @@ RULES:
                 debug_parts.append(f'tool=fetch_url:"{shown}"')
             text = await self.fetch_page_text(url, max_chars=6000)
             return text or f"Error: could not fetch {url} (empty or non-200 response)."
+        if name == "search_history":
+            return await self._glm_search_history(ctx, args, debug_parts, show_debug)
+        if name == "query_message_log":
+            return await self._glm_query_message_log(ctx, args, debug_parts, show_debug)
         if name != "web_search":
             if show_debug:
                 debug_parts.append(f"tool={name or '?'}:unknown")
@@ -850,7 +1064,7 @@ RULES:
 
     async def _glm_chat_with_tools(self, ctx, payload: dict, settings: dict,
                                    debug_parts: list, show_debug: bool) -> tuple[dict, dict]:
-        """Send a GLM chat completion, executing any web_search tool calls.
+        """Send a GLM chat completion, executing any tool calls it requests.
 
         Returns (final_response, cumulative_reported_usage). If the endpoint
         rejects the tools parameter, the call is retried once without tools.
@@ -990,6 +1204,12 @@ RULES:
                     max_thinking = 8000
                 backend = (await self.ai_cache.get_setting(ctx.guild.id, ctx.channel.id, "glm_thinking_backend") or "off").strip().lower()
 
+                tools_on = str(settings.get("glm_tools_enabled", "on")).lower() in ("on", "true", "yes", "1")
+                if tools_on:
+                    # Appended unconditionally (not per-invocation) so the cached
+                    # system prefix stays byte-stable for a given config.
+                    system_prompt += _GLM_TOOLS_GUIDANCE
+
                 user_content, system_prompt, image_tokens = await self._build_glm_user_content(
                     ctx, ask, system_prompt, settings, debug_parts, show_debug)
                 payload = {
@@ -1007,7 +1227,7 @@ RULES:
                     else:
                         payload["reasoning_effort"] = "none"
 
-                if str(settings.get("glm_tools_enabled", "on")).lower() in ("on", "true", "yes", "1"):
+                if tools_on:
                     payload["tools"] = _GLM_TOOLS
 
                 data, glm_usage = await self._glm_chat_with_tools(
@@ -1628,7 +1848,7 @@ RULES:
         embed.add_field(name="Chat", value=(
             "`!clai <question>` — Ask Claude (with channel context)\n"
             "`!sclai <question>` — Ask Claude with web search\n"
-            "`!glm <question>` — Ask GLM local model (context + web search tool)\n"
+            "`!glm <question>` — Ask GLM local model (context + search/fetch/log tools)\n"
             "`!sglm <question>` — Ask GLM with web search"
         ), inline=False)
         embed.add_field(name="Config (Admin)", value=(
