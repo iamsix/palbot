@@ -941,6 +941,9 @@ RULES:
     # UDF call, so a catastrophic-backtracking pattern gets its own bound.
     GLM_REGEX_TIMEOUT_S = 0.1
     GLM_TOOL_MAX_CHARS = 4000
+    # Activity tool runs 3 queries; give it its own budget so the shared
+    # 3s GLM_LOG_TIMEOUT_S isn't a single shared deadline across all three.
+    GLM_ACTIVITY_TIMEOUT_S = 8.0
 
     def _message_log_path(self, guild_id: int) -> str:
         # Same per-guild archive the Logger cog writes to.
@@ -1187,7 +1190,7 @@ RULES:
             return (f"Resolved {who!r} to user_id={user_id}, but there is no "
                     f"message log archive for this server yet ({path}).")
         uri = "file:" + os.path.abspath(path).replace(os.sep, "/") + "?mode=ro"
-        deadline = time.monotonic() + self.GLM_LOG_TIMEOUT_S
+        deadline = time.monotonic() + self.GLM_ACTIVITY_TIMEOUT_S
         try:
             async with aiosqlite.connect(uri, uri=True) as conn:
                 await conn.set_progress_handler(
