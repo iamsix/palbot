@@ -239,11 +239,18 @@ class GroupModalTests(unittest.IsolatedAsyncioTestCase):
                          ["Input $/M tokens", "Output $/M tokens",
                           "Cache-read $/M tokens"])
 
+    def test_modal_dispatches_via_on_submit(self):
+        # discord.py's Modal dispatcher only calls on_submit; a `callback`
+        # hook (the Button/Select one) would be dead code and the submit
+        # interaction would time out with a client-side error.
+        self.assertIn("on_submit", _GroupModal.__dict__)
+        self.assertNotIn("callback", _GroupModal.__dict__)
+
     async def test_partial_form_changes_only_filled_fields(self):
         modal = self._modal()
         modal.children[0]._value = "2500"
         interaction = mock_interaction()
-        await modal.callback(interaction)
+        await modal.on_submit(interaction)
         self.assertEqual(await self.cache.get_setting(1, 11, "glm_max_output_tokens"), 2500)
         self.assertEqual(await self.cache.get_setting(1, 11, "glm_max_thinking_tokens"),
                          SETTINGS_SPEC["glm_max_thinking_tokens"][0])
@@ -256,7 +263,7 @@ class GroupModalTests(unittest.IsolatedAsyncioTestCase):
         for item in modal.children:
             item._value = ""
         interaction = mock_interaction()
-        await modal.callback(interaction)
+        await modal.on_submit(interaction)
         self.assertIn("Nothing changed", interaction.response.send_message.await_args.args[0])
 
     async def test_reset_word_restores_default(self):
@@ -264,7 +271,7 @@ class GroupModalTests(unittest.IsolatedAsyncioTestCase):
         modal = self._modal(fields=("glm_max_output_tokens",))
         modal.children[0]._value = "default"
         interaction = mock_interaction()
-        await modal.callback(interaction)
+        await modal.on_submit(interaction)
         self.assertEqual(await self.cache.get_setting(1, 11, "glm_max_output_tokens"),
                          SETTINGS_SPEC["glm_max_output_tokens"][0])
 
@@ -272,7 +279,7 @@ class GroupModalTests(unittest.IsolatedAsyncioTestCase):
         modal = self._modal(fields=("glm_max_output_tokens",))
         modal.children[0]._value = "abc"
         interaction = mock_interaction()
-        await modal.callback(interaction)
+        await modal.on_submit(interaction)
         msg = interaction.response.send_message.await_args.args[0]
         self.assertIn("❌", msg)
         self.assertEqual(await self.cache.get_setting(1, 11, "glm_max_output_tokens"),
@@ -282,7 +289,7 @@ class GroupModalTests(unittest.IsolatedAsyncioTestCase):
         modal = _GroupModal(self.cache, 1, None, "t", ("debug",), {})
         modal.children[0]._value = "off"
         interaction = mock_interaction()
-        await modal.callback(interaction)
+        await modal.on_submit(interaction)
         self.assertEqual(await self.cache.get_setting(1, None, "debug"), "off")
 
 

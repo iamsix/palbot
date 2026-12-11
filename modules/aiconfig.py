@@ -180,7 +180,7 @@ class _GroupModal(discord.ui.Modal):
                        else discord.TextStyle.short),
             ))
 
-    async def callback(self, interaction: discord.Interaction):
+    async def on_submit(self, interaction: discord.Interaction):
         lines = []
         for idx, key in enumerate(self.fields):
             raw = (self.children[idx].value or "").strip()
