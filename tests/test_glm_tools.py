@@ -128,6 +128,8 @@ class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
 
         output = self.ctx.send.call_args.args[0]
         self.assertIn("Final answer", output)
+        # One Discord message per invocation, even with tool rounds.
+        self.assertEqual(self.ctx.send.await_count, 1)
         # Debug line shows the executed search query (debug=on, admin user).
         self.assertIn('tool=web_search:"palbot news"', output)
         # Usage logged covers both rounds (10+20 prompt, 5+8 completion).
@@ -151,6 +153,7 @@ class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(tool_messages), 3)
         self.assertIn("Tool budget exhausted", tool_messages[2]["content"])
         self.assertIn("Done", self.ctx.send.call_args.args[0])
+        self.assertEqual(self.ctx.send.await_count, 1)
 
     async def test_debug_line_truncates_long_query(self):
         long_query = "x" * 100
