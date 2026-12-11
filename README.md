@@ -31,12 +31,21 @@ counts/estimates and budget omissions; API-reported usage takes precedence.
 Text-only requests keep their original string payload, and images are treated
 as background context unless the question specifically asks about them.
 
-## GLM web search tool
+## GLM tools
 
 With `glm_tools_enabled` on (default), `!glm` offers the model native
-OpenAI-compatible `tools`: `web_search` (query → Brave/Google search with
-page content) and `fetch_url` (a specific http(s) URL → readable page text).
-The model decides when to call them. Tool calls execute through the same
+OpenAI-compatible `tools`:
+
+- `web_search` (query → Brave/Google search with page content)
+- `fetch_url` (a specific http(s) URL → readable page text)
+- `search_history` (guild-wide Discord message search over the server's full
+  history, for anything the injected context doesn't already cover)
+- `query_message_log` (read-only SQL over the Logger cog's per-guild SQLite
+  message archive in `logfiles/`, for counts/aggregates like "how many times
+  did X mention Y"; single SELECT/WITH statement, 50-row cap, 3s timeout)
+
+The model decides when to call them, guided by a static tool-boundary note
+appended to the system prompt. Web tool calls execute through the same
 grounding helpers as `!sglm` (`brave_api_key` global setting,
 `search_max_tokens` budget), up to `GLM_MAX_TOOL_ROUNDS` (2) tool rounds
 per invocation. After the cap, pending tool calls get a budget-exhausted
