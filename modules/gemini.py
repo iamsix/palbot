@@ -329,14 +329,14 @@ class Gemini(commands.Cog):
                 ask = self.resolve_mentions(ctx, ask)
                 try:
                     client = genai.Client(api_key=next(self.keys))
-                    grounding_tool = Tool(
-                        google_search=GoogleSearch()
-                    )
+                    # grounding_tool = Tool(
+                    #     google_search=GoogleSearch()
+                    # )
                     response = await client.aio.models.generate_content(
-                        model="gemini-2.5-flash",
+                        model="gemini-3.5-flash-lite",
                         contents=ask,
                         config=GenerateContentConfig(
-                            tools=[grounding_tool],
+                            # tools=[grounding_tool],
                             system_instruction=settings["system_instruction"],
                         ),
                     )
