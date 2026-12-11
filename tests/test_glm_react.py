@@ -11,12 +11,17 @@ from modules.copilot import (_GLM_REACT_TOOL, _GLM_TOOLS,
                              _set_glm_thinking_reaction)
 
 
-def make_ctx():
+def make_emoji(name, id_, animated=False):
+    return SimpleNamespace(name=name, id=id_, animated=animated)
+
+
+def make_ctx(emojis=None):
     trigger = SimpleNamespace(id=111, add_reaction=AsyncMock(),
                               remove_reaction=AsyncMock())
     channel = SimpleNamespace(fetch_message=AsyncMock())
     return SimpleNamespace(message=trigger, channel=channel,
-                           me=object(), guild=SimpleNamespace(id=1))
+                           me=object(),
+                           guild=SimpleNamespace(id=1, emojis=emojis or []))
 
 
 def call(ctx, args, turn_state=None, debug=None):
@@ -70,7 +75,7 @@ class ReactToolTests(unittest.TestCase):
     def test_bad_emoji_is_graceful(self):
         ctx = make_ctx()
         ctx.message.add_reaction.side_effect = RuntimeError("bad emoji")
-        out = call(ctx, {"emoji": "not_an_emoji"})
+        out = call(ctx, {"emoji": "<:bogus:999>"})
         self.assertIn("Could not add reaction", out)
 
     def test_per_turn_cap(self):
@@ -87,6 +92,29 @@ class ReactToolTests(unittest.TestCase):
         debug = []
         call(make_ctx(), {"emoji": "👍"}, debug=debug)
         self.assertIn("tool=react_to_message:👍", debug)
+
+    def test_shorthand_name_resolves_against_server(self):
+        emojis = [make_emoji("palshib", 111)]
+        ctx = make_ctx(emojis)
+        call(ctx, {"emoji": ":palshib:"})
+        ctx.message.add_reaction.assert_awaited_once_with("<:palshib:111>")
+
+    def test_bare_name_resolves_against_server(self):
+        emojis = [make_emoji("party", 222, animated=True)]
+        ctx = make_ctx(emojis)
+        call(ctx, {"emoji": "party"})
+        ctx.message.add_reaction.assert_awaited_once_with("<a:party:222>")
+
+    def test_unknown_name_is_graceful(self):
+        ctx = make_ctx([make_emoji("palshib", 111)])
+        out = call(ctx, {"emoji": ":zzz:"})
+        self.assertIn("No server emoji named 'zzz'", out)
+        ctx.message.add_reaction.assert_not_awaited()
+
+    def test_name_id_form_passes_through(self):
+        ctx = make_ctx([])
+        call(ctx, {"emoji": "palshib:111"})
+        ctx.message.add_reaction.assert_awaited_once_with("palshib:111")
 
 
 class ThinkingReactionTests(unittest.IsolatedAsyncioTestCase):
