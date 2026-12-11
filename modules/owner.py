@@ -150,8 +150,10 @@ class OwnerCog(commands.Cog, name="Owner Commands"):
         try:
             await self.bot.load_extension(cog)
         except Exception as e:
+            self.bot.note_module_failure(cog.rsplit(".", 1)[-1], e)
             await ctx.send(f'**`ERROR:`** {type(e).__name__} - {e}')
         else:
+            self.bot.note_module_success(cog.rsplit(".", 1)[-1])
             await ctx.send('**`SUCCESS`**')
 
     @commands.command(name='unload', hidden=True)
@@ -179,8 +181,10 @@ class OwnerCog(commands.Cog, name="Owner Commands"):
             await self.bot.unload_extension(cog)
             await self.bot.load_extension(cog)
         except Exception as e:
+            self.bot.note_module_failure(cog.rsplit(".", 1)[-1], e)
             await ctx.send(f'**`ERROR:`** {type(e).__name__} - {e}')
         else:
+            self.bot.note_module_success(cog.rsplit(".", 1)[-1])
             await ctx.send(f'{cog} **`SUCCESS`**')
 
 
@@ -194,10 +198,13 @@ class OwnerCog(commands.Cog, name="Owner Commands"):
         for module in modlist:
             try:
                 self.bot.reload_extension(module)
-            except Exception:
+            except Exception as e:
+                self.bot.note_module_failure(module.rsplit(".", 1)[-1], e)
                 await ctx.send(f"Failed to load module {module}")
                 print(f'Failed to load cog {module}', file=sys.stderr)
                 traceback.print_exc()
+            else:
+                self.bot.note_module_success(module.rsplit(".", 1)[-1])
         mods = '\n'.join(modlist)
         await ctx.send(f"Reloaded:\n {mods}")
 
