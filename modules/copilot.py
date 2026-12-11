@@ -1267,10 +1267,6 @@ RULES:
         else:
             await ctx.send(output[:1980])
 
-    # Max web_search tool rounds per !glm invocation — the backend serves one
-    # sequence at a time, so keep the agentic loop short.
-    GLM_MAX_TOOL_ROUNDS = 2
-
     @staticmethod
     def _glm_tools_unsupported(error: Exception) -> bool:
         """Heuristic: does this API error mean the endpoint lacks tool support?"""
@@ -1776,12 +1772,13 @@ RULES:
 
         Returns (final_response, cumulative_reported_usage). If the endpoint
         rejects the tools parameter, the call is retried once without tools.
-        Tool rounds are capped at GLM_MAX_TOOL_ROUNDS; past the cap, pending
-        tool calls get a budget-exhausted note and one final tools-free call
-        forces a text answer.
+        Tool rounds are capped by the glm_max_tool_rounds setting; past the
+        cap, pending tool calls get a budget-exhausted note and one final
+        tools-free call forces a text answer.
         """
         has_tools = "tools" in payload
         rounds = 0
+        max_rounds = settings.get("glm_max_tool_rounds", 4)
         usage_totals: dict = {}
         # Per-turn state shared by tool handlers (react_to_message cap).
         turn_state: dict = {}
@@ -1811,7 +1808,7 @@ RULES:
             if not tool_calls:
                 return data, usage_totals
 
-            if rounds >= self.GLM_MAX_TOOL_ROUNDS:
+            if rounds >= max_rounds:
                 # Budget exhausted: acknowledge the pending calls, then force a
                 # text answer with one final call that offers no tools.
                 payload["messages"].append({

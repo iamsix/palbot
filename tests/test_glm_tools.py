@@ -137,6 +137,7 @@ class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(usage_args[3:5], (30, 13))
 
     async def test_tool_budget_exhausted_forces_text_answer(self):
+        self.settings["glm_max_tool_rounds"] = 2
         self.cog.glm_provider.chat = AsyncMock(side_effect=[
             tool_call_response("q1", "call_1"),
             tool_call_response("q2", "call_2"),
@@ -154,6 +155,23 @@ class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Tool budget exhausted", tool_messages[2]["content"])
         self.assertIn("Done", self.ctx.send.call_args.args[0])
         self.assertEqual(self.ctx.send.await_count, 1)
+
+    async def test_tool_rounds_setting_controls_cap(self):
+        # The cap is a per-channel setting now, not a class constant: with 1
+        # round allowed, the second tool call hits the exhausted path.
+        self.assertEqual(SETTINGS_SPEC["glm_max_tool_rounds"][0], 4)
+        self.settings["glm_max_tool_rounds"] = 1
+        self.cog.glm_provider.chat = AsyncMock(side_effect=[
+            tool_call_response("q1", "call_1"),
+            tool_call_response("q2", "call_2"),
+            text_response("Done"),
+        ])
+        await self.run_glm()
+        self.assertEqual(self.cog.glm_provider.chat.await_count, 3)
+        self.assertEqual(self.cog._web_search.await_count, 1)
+        final_payload = self.cog.glm_provider.chat.call_args_list[2].args[0]
+        self.assertNotIn("tools", final_payload)
+        self.assertIn("Done", self.ctx.send.call_args.args[0])
 
     async def test_debug_line_truncates_long_query(self):
         long_query = "x" * 100
