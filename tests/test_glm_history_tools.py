@@ -181,6 +181,19 @@ class QueryMessageLogToolTests(unittest.IsolatedAsyncioTestCase):
             [], False)
         self.assertIn("3", out)
 
+    async def test_catastrophic_regexp_times_out_per_row(self):
+        await self.seed_db(rows=1)
+        async with aiosqlite.connect("logfiles/guild_1_log.sqlite") as conn:
+            await conn.execute(
+                "INSERT INTO messages VALUES (?, 9, 2, ?, '', NULL, 0, 0)",
+                (9999, "a" * 2000 + "!"))
+            await conn.commit()
+        out = await self.cog._glm_query_message_log(
+            self.ctx,
+            {"sql": "SELECT COUNT(*) AS hits FROM messages WHERE message REGEXP '(a+)+$'"},
+            [], False)
+        self.assertIn("timed out", out)
+
     async def test_query_timeout(self):
         await self.seed_db(rows=1)
         self.cog.GLM_LOG_TIMEOUT_S = 0.05
