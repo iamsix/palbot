@@ -1,4 +1,4 @@
-"""AI config panel + slash commands: python -m unittest discover -s tests -p test_aiconfig.py."""
+"""AI config panel v2 + slash commands: python -m unittest discover -s tests -p test_aiconfig.py."""
 
 import os
 import tempfile
@@ -9,9 +9,9 @@ import discord
 from discord.ext import commands
 
 from modules.ai_cache import AICache, SETTINGS_SPEC
-from modules.aiconfig import (AIConfig, _PanelView, _PricingModal, _SettingModal,
-                              _fmt_current, _glm_settings_autocomplete,
-                              _settings_autocomplete)
+from modules.aiconfig import (AIConfig, _GROUPS, _GroupModal, _PanelView,
+                              _TOGGLES, _field_placeholder, _fmt_current,
+                              _glm_settings_autocomplete, _settings_autocomplete)
 
 
 def mock_interaction(guild_id=1, channel_id=11):
@@ -63,6 +63,11 @@ class FormattingTests(unittest.TestCase):
         self.assertEqual(_fmt_current("glm_max_output_tokens", 2500),
                          "2500 · range 100-8000")
 
+    def test_fmt_current_marks_default(self):
+        default = SETTINGS_SPEC["glm_max_output_tokens"][0]
+        self.assertEqual(_fmt_current("glm_max_output_tokens", default),
+                         f"{default} · range 100-8000 *(default)*")
+
     def test_fmt_current_unset_string(self):
         self.assertEqual(_fmt_current("glm_system_prompt", ""), "(unset)")
 
@@ -70,6 +75,44 @@ class FormattingTests(unittest.TestCase):
         out = _fmt_current("glm_system_prompt", "x" * 200)
         self.assertLessEqual(len(out), 61)
         self.assertTrue(out.endswith("..."))
+
+    def test_field_placeholder_shows_current_and_default_marker(self):
+        ph = _field_placeholder("glm_max_output_tokens", 2000)
+        self.assertIn("now: 2000 (default)", ph)
+        self.assertIn("100-8000", ph)
+        self.assertIn("blank = keep", ph)
+        ph2 = _field_placeholder("glm_max_output_tokens", 2500)
+        self.assertIn("now: 2500", ph2)
+        self.assertNotIn("(default)", ph2)
+
+    def test_field_placeholder_secret_and_prompt(self):
+        self.assertEqual(_field_placeholder("glm_api_key", ""),
+                         "now: not set · blank = keep")
+        self.assertEqual(_field_placeholder("glm_api_key", "sk-123"),
+                         "now: set · blank = keep")
+        self.assertEqual(_field_placeholder("glm_system_prompt", ""),
+                         "empty = built-in prompt · blank = keep")
+
+    def test_field_placeholder_length_cap(self):
+        ph = _field_placeholder("glm_model", "x" * 500)
+        self.assertLessEqual(len(ph), 100)
+
+
+class PanelCoverageTests(unittest.TestCase):
+    def test_groups_and_toggles_cover_all_settings_exactly_once(self):
+        grouped = [k for _label, _title, fields in _GROUPS for k in fields]
+        toggled = [k for k, _pretty in _TOGGLES]
+        all_keys = grouped + toggled
+        self.assertEqual(len(all_keys), len(set(all_keys)), "duplicate setting")
+        self.assertEqual(set(all_keys), set(SETTINGS_SPEC), "coverage mismatch")
+
+    def test_group_modals_fit_five_fields(self):
+        for _label, _title, fields in _GROUPS:
+            self.assertLessEqual(len(fields), 5)
+
+    def test_group_labels_unique(self):
+        labels = [label for label, _t, _f in _GROUPS]
+        self.assertEqual(len(labels), len(set(labels)))
 
 
 class PanelViewTests(unittest.IsolatedAsyncioTestCase):
@@ -91,11 +134,21 @@ class PanelViewTests(unittest.IsolatedAsyncioTestCase):
         panel = await self._panel()
         buttons = [i for i in panel.children if isinstance(i, discord.ui.Button)]
         selects = [i for i in panel.children if isinstance(i, discord.ui.Select)]
-        self.assertEqual(len(buttons), 5)  # scope, pricing, 3 toggles
-        self.assertEqual(len(selects), 2)
-        glm_select = next(s for s in selects if "GLM" in s.placeholder)
-        self.assertTrue(all(o.value.startswith("glm_") for o in glm_select.options))
+        # 1 scope + 6 toggles + 7 category buttons, no selects
+        self.assertEqual(len(buttons), 14)
+        self.assertEqual(len(selects), 0)
         self.assertEqual(panel.scope_id, 11)
+
+    async def test_toggle_labels_state_the_setting_and_state(self):
+        panel = await self._panel()
+        labels = [b.label for b in panel.children if isinstance(b, discord.ui.Button)]
+        # debug defaults to "off"
+        self.assertIn("🔧 Debug line: off ⚪️", labels)
+        # glm_show_reasoning defaults to "off"
+        self.assertIn("🧠 Reasoning display: off ⚪️", labels)
+        # these default to "on"
+        self.assertIn("🔧 GLM tools: ON 🟢", labels)
+        self.assertIn("📜 History context: ON 🟢", labels)
 
     async def test_scope_button_flips_server_scope(self):
         panel = await self._panel()
@@ -107,22 +160,21 @@ class PanelViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(panel.scope_id)
         self.assertIn("server-wide", scope_btn.label)
         interaction.response.edit_message.assert_awaited_once()
-        await self.cache.close()
 
-    async def test_toggle_button_flips_setting(self):
+    async def test_toggle_button_flips_setting_and_label(self):
         panel = await self._panel()
-        await self.cache.set_setting(1, 11, "debug", "off")
-        panel.settings["debug"] = "off"
+        await self.cache.set_setting(1, 11, "debug", "on")
+        panel.settings["debug"] = "on"
         toggle = next(i for i in panel.children
-                      if isinstance(i, discord.ui.Button) and "Debug" in i.label)
+                      if isinstance(i, discord.ui.Button) and "Debug line" in i.label)
         interaction = mock_interaction()
         await toggle.callback(interaction)
-        self.assertEqual(await self.cache.get_setting(1, 11, "debug"), "on")
-        self.assertIn("🟢", toggle.label)
+        self.assertEqual(await self.cache.get_setting(1, 11, "debug"), "off")
+        self.assertIn("🔧 Debug line: off ⚪️", toggle.label)
+        self.assertEqual(toggle.style, discord.ButtonStyle.secondary)
         interaction.response.edit_message.assert_awaited_once()
-        await self.cache.close()
 
-    async def test_pricing_button_opens_modal(self):
+    async def test_group_button_opens_group_modal(self):
         panel = await self._panel()
         btn = next(i for i in panel.children
                    if isinstance(i, discord.ui.Button) and "pricing" in i.label)
@@ -130,23 +182,25 @@ class PanelViewTests(unittest.IsolatedAsyncioTestCase):
         await btn.callback(interaction)
         interaction.response.send_modal.assert_awaited_once()
         modal = interaction.response.send_modal.await_args.args[0]
-        self.assertIsInstance(modal, _PricingModal)
-        await self.cache.close()
+        self.assertIsInstance(modal, _GroupModal)
+        self.assertEqual(modal.fields,
+                         ("glm_price_input", "glm_price_output", "glm_price_cache"))
 
-    async def test_setting_select_opens_modal(self):
+    async def test_modal_placeholders_show_current_values(self):
         panel = await self._panel()
-        select = next(i for i in panel.children if isinstance(i, discord.ui.Select))
-        interaction = mock_interaction()
-        with patch.object(type(select), "values", ["glm_max_output_tokens"]):
-            await select.callback(interaction)
-        interaction.response.send_modal.assert_awaited_once()
-        modal = interaction.response.send_modal.await_args.args[0]
-        self.assertIsInstance(modal, _SettingModal)
-        self.assertEqual(modal.key, "glm_max_output_tokens")
-        await self.cache.close()
+        await self.cache.set_setting(1, 11, "glm_max_output_tokens", "2500")
+        panel.settings["glm_max_output_tokens"] = 2500
+        modal = _GroupModal(self.cache, 1, 11, "GLM model & output",
+                            ("glm_max_output_tokens", "glm_max_thinking_tokens"),
+                            panel.settings)
+        ph = modal.children[0].placeholder
+        self.assertIn("now: 2500", ph)
+        self.assertNotIn("(default)", ph)
+        # thinking budget untouched -> still at default
+        self.assertIn("(default)", modal.children[1].placeholder)
 
 
-class ModalTests(unittest.IsolatedAsyncioTestCase):
+class GroupModalTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.cache = AICache(os.path.join(self.tmp.name, "logs"))
@@ -157,63 +211,56 @@ class ModalTests(unittest.IsolatedAsyncioTestCase):
 
         self.addAsyncCleanup(_cleanup)
 
-    async def test_setting_modal_saves_value(self):
-        modal = _SettingModal(self.cache, 1, 11, "glm_max_output_tokens")
+    def _modal(self, fields=("glm_max_output_tokens", "glm_max_thinking_tokens"),
+               settings=None):
+        return _GroupModal(self.cache, 1, 11, "GLM model & output", fields,
+                           settings or {})
+
+    async def test_partial_form_changes_only_filled_fields(self):
+        modal = self._modal()
         modal.children[0]._value = "2500"
         interaction = mock_interaction()
         await modal.callback(interaction)
         self.assertEqual(await self.cache.get_setting(1, 11, "glm_max_output_tokens"), 2500)
+        self.assertEqual(await self.cache.get_setting(1, 11, "glm_max_thinking_tokens"),
+                         SETTINGS_SPEC["glm_max_thinking_tokens"][0])
         msg = interaction.response.send_message.await_args.args[0]
-        self.assertIn("✅", msg)
-        await self.cache.close()
+        self.assertIn("glm_max_output_tokens", msg)
+        self.assertNotIn("glm_max_thinking_tokens", msg)
 
-    async def test_setting_modal_empty_resets_to_default(self):
-        await self.cache.set_setting(1, 11, "glm_max_output_tokens", "2500")
-        modal = _SettingModal(self.cache, 1, 11, "glm_max_output_tokens")
-        modal.children[0]._value = ""
-        interaction = mock_interaction()
-        await modal.callback(interaction)
-        self.assertEqual(await self.cache.get_setting(1, 11, "glm_max_output_tokens"),
-                         SETTINGS_SPEC["glm_max_output_tokens"][0])
-        await self.cache.close()
-
-    async def test_setting_modal_invalid_reports_error(self):
-        modal = _SettingModal(self.cache, 1, 11, "glm_max_output_tokens")
-        modal.children[0]._value = "abc"
-        interaction = mock_interaction()
-        await modal.callback(interaction)
-        msg = interaction.response.send_message.await_args.args[0]
-        self.assertTrue(msg.startswith("❌"))
-        self.assertEqual(await self.cache.get_setting(1, 11, "glm_max_output_tokens"),
-                         SETTINGS_SPEC["glm_max_output_tokens"][0])
-        await self.cache.close()
-
-    async def test_pricing_modal_only_touches_filled_fields(self):
-        await self.cache.set_setting(1, None, "glm_price_output", "3.0")
-        modal = _PricingModal(self.cache, 1, 11, {"glm_price_input": 0.5,
-                                                  "glm_price_output": 3.0,
-                                                  "glm_price_cache": 0.0})
-        modal.children[0]._value = "0.0035"
-        modal.children[1]._value = ""
-        modal.children[2]._value = " 0 "
-        interaction = mock_interaction()
-        await modal.callback(interaction)
-        self.assertEqual(await self.cache.get_setting(1, 11, "glm_price_input"), 0.0035)
-        self.assertEqual(await self.cache.get_setting(1, 11, "glm_price_output"), 3.0)
-        self.assertEqual(await self.cache.get_setting(1, 11, "glm_price_cache"), 0.0)
-        msg = interaction.response.send_message.await_args.args[0]
-        self.assertIn("glm_price_input", msg)
-        self.assertNotIn("glm_price_output", msg)
-        await self.cache.close()
-
-    async def test_pricing_modal_all_blank_is_noop(self):
-        modal = _PricingModal(self.cache, 1, 11, {})
+    async def test_all_blank_is_noop(self):
+        modal = self._modal()
         for item in modal.children:
             item._value = ""
         interaction = mock_interaction()
         await modal.callback(interaction)
         self.assertIn("Nothing changed", interaction.response.send_message.await_args.args[0])
-        await self.cache.close()
+
+    async def test_reset_word_restores_default(self):
+        await self.cache.set_setting(1, 11, "glm_max_output_tokens", "2500")
+        modal = self._modal(fields=("glm_max_output_tokens",))
+        modal.children[0]._value = "default"
+        interaction = mock_interaction()
+        await modal.callback(interaction)
+        self.assertEqual(await self.cache.get_setting(1, 11, "glm_max_output_tokens"),
+                         SETTINGS_SPEC["glm_max_output_tokens"][0])
+
+    async def test_invalid_value_reports_error(self):
+        modal = self._modal(fields=("glm_max_output_tokens",))
+        modal.children[0]._value = "abc"
+        interaction = mock_interaction()
+        await modal.callback(interaction)
+        msg = interaction.response.send_message.await_args.args[0]
+        self.assertIn("❌", msg)
+        self.assertEqual(await self.cache.get_setting(1, 11, "glm_max_output_tokens"),
+                         SETTINGS_SPEC["glm_max_output_tokens"][0])
+
+    async def test_scope_server_wide_when_channel_id_none(self):
+        modal = _GroupModal(self.cache, 1, None, "t", ("debug",), {})
+        modal.children[0]._value = "off"
+        interaction = mock_interaction()
+        await modal.callback(interaction)
+        self.assertEqual(await self.cache.get_setting(1, None, "debug"), "off")
 
 
 class SlashConfigCommandTests(unittest.IsolatedAsyncioTestCase):
@@ -235,14 +282,12 @@ class SlashConfigCommandTests(unittest.IsolatedAsyncioTestCase):
         msg = interaction.response.send_message.await_args.args[0]
         self.assertIn("AI Settings", msg)
         self.assertIn("glm_model", msg)
-        await self.cog.ai_cache.close()
 
     async def test_set_setting(self):
         interaction = mock_interaction()
         await self.cog._run_config(interaction, "glm_price_input", "0.0035", "GLM Settings",
                                    prefix="glm_")
         self.assertEqual(await self.cog.ai_cache.get_setting(1, 11, "glm_price_input"), 0.0035)
-        await self.cog.ai_cache.close()
 
     async def test_wrong_prefix_rejected(self):
         interaction = mock_interaction()
@@ -250,7 +295,6 @@ class SlashConfigCommandTests(unittest.IsolatedAsyncioTestCase):
                                    prefix="glm_")
         msg = interaction.response.send_message.await_args.args[0]
         self.assertTrue(msg.startswith("❌"))
-        await self.cog.ai_cache.close()
 
     async def test_missing_value_shows_usage(self):
         interaction = mock_interaction()
@@ -258,7 +302,6 @@ class SlashConfigCommandTests(unittest.IsolatedAsyncioTestCase):
                                    prefix="glm_")
         msg = interaction.response.send_message.await_args.args[0]
         self.assertIn("Usage:", msg)
-        await self.cog.ai_cache.close()
 
 
 if __name__ == "__main__":

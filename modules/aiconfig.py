@@ -1,11 +1,12 @@
 """Discord-native AI settings UI.
 
-/aiconfig opens an ephemeral control panel: scope switch (channel vs
-server-wide), quick-flip toggles for the on/off settings, a one-form
-pricing modal, and setting pickers that show current values — picking one
-opens a modal form. /claiconfig and /glmconfig are slash versions of the
-! commands with autocomplete on the setting name. Bot Admin gated, same
-rule as !claiconfig.
+/aiconfig opens an ephemeral control panel: scope switch, explicit
+instant-flip toggles for the on/off settings, and category buttons that
+open grouped multi-field forms — every field shows its current value
+(marked when it is the default); blank keeps it, `default` resets it.
+/claiconfig and /glmconfig are slash versions of the ! commands with
+autocomplete on the setting name. Bot Admin gated, same rule as
+!claiconfig.
 """
 
 import discord
@@ -17,6 +18,41 @@ from modules.ai_cache import (AICache, SETTINGS_SPEC, SETTINGS_HELP,
 
 BOT_ADMIN_ROLE = "Bot Admin"
 _RESET_WORDS = ("none", "reset", "clear", "default")
+
+# Instant-flip on/off settings, shown as labeled toggle buttons.
+_TOGGLES = (
+    ("debug", "🔧 Debug line"),
+    ("glm_show_reasoning", "🧠 Reasoning display"),
+    ("glm_tools_enabled", "🔧 GLM tools"),
+    ("enabled", "🤖 Clai commands"),
+    ("glm_enabled", "✨ GLM commands"),
+    ("context", "📜 History context"),
+)
+
+# Category buttons → grouped setting forms (max 5 fields per modal).
+# Each field's placeholder shows the setting's current value.
+_GROUPS = (
+    ("💰 GLM pricing", "GLM pricing ($/M tokens)",
+     ("glm_price_input", "glm_price_output", "glm_price_cache")),
+    ("🧠 GLM model", "GLM model & output",
+     ("glm_model", "glm_compact_model", "glm_max_output_tokens",
+      "glm_max_thinking_tokens", "glm_thinking_backend")),
+    ("📚 GLM context", "GLM context & compaction",
+     ("glm_raw_hours", "glm_compact_days", "glm_raw_max_tokens",
+      "glm_compact_max_tokens", "glm_recompact_raw_tokens")),
+    ("🔌 GLM endpoint", "GLM endpoint & keys",
+     ("glm_base_url", "glm_api_key", "glm_system_prompt",
+      "glm_max_compaction_input")),
+    ("🤖 Clai model", "Clai model & output",
+     ("answer_model", "compact_model", "max_output_tokens",
+      "max_context_tokens", "max_compaction_input")),
+    ("📖 Clai context", "Clai context & compaction",
+     ("compact_days", "raw_hours", "raw_max_tokens",
+      "compact_max_tokens", "recompact_raw_tokens")),
+    ("🎨 Clai misc", "Clai misc",
+     ("image_lookback", "search_max_tokens", "system_prompt",
+      "brave_api_key")),
+)
 
 
 async def _is_bot_admin(bot, user) -> bool:
@@ -34,9 +70,32 @@ def _fmt_current(key, value):
     if value is None or value == "":
         return f"(default: {default})" if default not in (None, "") else "(unset)"
     if lo is not None:
-        return f"{value} · range {lo}-{_hi}"
-    text = str(value)
-    return text if len(text) <= 60 else text[:57] + "..."
+        text = f"{value} · range {lo}-{_hi}"
+    else:
+        text = str(value)
+        if len(text) > 60:
+            text = text[:57] + "..."
+    return text + (" *(default)*" if value == default else "")
+
+
+def _field_placeholder(key, value):
+    """Modal placeholder: current value (marked if default), range, blank hint."""
+    default, lo, hi = SETTINGS_SPEC[key]
+    if key in SECRET_SETTINGS:
+        base = "set" if value else "not set"
+    elif key.endswith("system_prompt") and value in (None, ""):
+        return "empty = built-in prompt · blank = keep"
+    elif value is None or value == "":
+        base = "unset"
+    else:
+        text = str(value)
+        base = text if len(text) <= 40 else text[:37] + "..."
+    ph = f"now: {base}"
+    if value == default and key not in SECRET_SETTINGS:
+        ph += " (default)"
+    if lo is not None:
+        ph += f" · {lo}-{hi}"
+    return (ph + " · blank = keep")[:100]
 
 
 def _confirm_text(key, value, channel_id):
@@ -46,70 +105,37 @@ def _confirm_text(key, value, channel_id):
     return f"✅ `{key}` set to **{value}** for {scope}"
 
 
-class _SettingModal(discord.ui.Modal):
-    """Edit one setting; an empty input resets it to the default."""
+class _GroupModal(discord.ui.Modal):
+    """Edit a group of settings in one form. Blank field keeps the current
+    value; a reset word (`default`/`none`/`reset`/`clear`) restores the
+    setting's default."""
 
-    def __init__(self, cache, guild_id, channel_id, key):
-        default, lo, hi = SETTINGS_SPEC[key]
-        super().__init__(title=f"Set {key}"[:45])
+    def __init__(self, cache, guild_id, channel_id, title, fields, settings):
+        super().__init__(title=title[:45])
         self.cache = cache
         self.guild_id = guild_id
         self.channel_id = channel_id
-        self.key = key
-        if key.endswith("system_prompt") and default in (None, ""):
-            placeholder = "empty = built-in prompt"
-        else:
-            placeholder = f"default {default}"
-            if lo is not None:
-                placeholder += f" · range {lo}-{hi}"
-        self.add_item(discord.ui.TextInput(
-            label=SETTINGS_HELP.get(key, key)[:45],
-            placeholder=placeholder[:100],
-            required=False,
-            style=(discord.TextStyle.paragraph if key.endswith("system_prompt")
-                   else discord.TextStyle.short),
-        ))
-
-    async def callback(self, interaction: discord.Interaction):
-        raw = (self.children[0].value or "").strip()
-        if not raw or raw.lower() in _RESET_WORDS:
-            value = SETTINGS_SPEC[self.key][0]
-        else:
-            value = raw
-        ok, err = await self.cache.set_setting(self.guild_id, self.channel_id, self.key, value)
-        if ok:
-            await interaction.response.send_message(
-                _confirm_text(self.key, value, self.channel_id), ephemeral=True)
-        else:
-            await interaction.response.send_message(f"❌ {err}", ephemeral=True)
-
-
-class _PricingModal(discord.ui.Modal):
-    """Set the three glm_price_* rates in one form; blank fields keep current."""
-
-    _KEYS = ("glm_price_input", "glm_price_output", "glm_price_cache")
-    _LABELS = ("Input $/M tokens", "Output $/M tokens", "Cache-read $/M tokens")
-
-    def __init__(self, cache, guild_id, channel_id, current):
-        super().__init__(title="GLM pricing ($/M tokens)")
-        self.cache = cache
-        self.guild_id = guild_id
-        self.channel_id = channel_id
-        for key, label in zip(self._KEYS, self._LABELS):
+        self.fields = fields
+        for key in fields:
             self.add_item(discord.ui.TextInput(
-                label=label,
-                placeholder=f"now: {current.get(key)} · blank = keep"[:100],
+                label=key[:45],
+                placeholder=_field_placeholder(key, settings.get(key)),
                 required=False,
+                style=(discord.TextStyle.paragraph if key.endswith("system_prompt")
+                       else discord.TextStyle.short),
             ))
 
     async def callback(self, interaction: discord.Interaction):
         lines = []
-        for idx, key in enumerate(self._KEYS):
+        for idx, key in enumerate(self.fields):
             raw = (self.children[idx].value or "").strip()
             if not raw:
-                continue
+                continue  # blank keeps the current value
+            if raw.lower() in _RESET_WORDS:
+                raw = str(SETTINGS_SPEC[key][0])
             ok, err = await self.cache.set_setting(self.guild_id, self.channel_id, key, raw)
-            lines.append(f"❌ `{key}`: {err}" if not ok else f"✅ `{key}` = {raw}")
+            lines.append(f"❌ `{key}`: {err}" if not ok
+                         else _confirm_text(key, raw, self.channel_id))
         await interaction.response.send_message(
             "\n".join(lines) if lines else "Nothing changed.", ephemeral=True)
 
@@ -121,63 +147,68 @@ class _ScopeButton(discord.ui.Button):
             style=discord.ButtonStyle.primary)
         self.panel = panel
 
+    def _refresh(self):
+        self.label = ("🌐 Scope: server-wide" if self.panel.server_scope
+                      else "📍 Scope: this channel")
+
     async def callback(self, interaction: discord.Interaction):
-        panel = self.panel
-        panel.server_scope = not panel.server_scope
-        self.label = "🌐 Scope: server-wide" if panel.server_scope else "📍 Scope: this channel"
-        await interaction.response.edit_message(view=panel)
+        self.panel.server_scope = not self.panel.server_scope
+        self._refresh()
+        await interaction.response.edit_message(view=self.panel)
 
 
-class _PricingButton(discord.ui.Button):
-    def __init__(self, panel):
-        super().__init__(label="💰 GLM pricing", style=discord.ButtonStyle.success)
+class _GroupButton(discord.ui.Button):
+    def __init__(self, panel, group):
+        label, _title, _fields = group
+        super().__init__(label=label, style=discord.ButtonStyle.secondary)
         self.panel = panel
+        self.group = group
 
     async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(_PricingModal(
-            self.panel.cache, self.panel.guild_id, self.panel.scope_id, self.panel.settings))
+        _label, title, fields = self.group
+        await interaction.response.send_modal(_GroupModal(
+            self.panel.cache, self.panel.guild_id, self.panel.scope_id,
+            title, fields, self.panel.settings))
 
 
 class _ToggleButton(discord.ui.Button):
-    """Instant on/off flip for one of the quick-toggle settings."""
+    """Instant on/off flip for one toggle setting; label states what it is
+    and whether it is currently on."""
 
-    _PRETTY = {"debug": "Debug", "glm_show_reasoning": "Reasoning", "glm_tools_enabled": "Tools"}
-
-    def __init__(self, panel, key):
-        super().__init__(label=self._label(panel, key), style=discord.ButtonStyle.secondary)
+    def __init__(self, panel, key, pretty):
+        super().__init__(label=self._label(panel, key, pretty),
+                         style=self._style(panel, key))
         self.panel = panel
         self.key = key
+        self.pretty = pretty
 
     @staticmethod
-    def _label(panel, key):
-        on = str(panel.settings.get(key, "")).lower() in ("on", "true", "yes", "1")
-        return f"{'🟢' if on else '⚪️'} {_ToggleButton._PRETTY.get(key, key)}"
+    def _is_on(panel, key):
+        return str(panel.settings.get(key, "on")).lower() in ("on", "true", "yes", "1")
+
+    @classmethod
+    def _label(cls, panel, key, pretty):
+        return f"{pretty}: {'ON 🟢' if cls._is_on(panel, key) else 'off ⚪️'}"
+
+    @classmethod
+    def _style(cls, panel, key):
+        return (discord.ButtonStyle.success if cls._is_on(panel, key)
+                else discord.ButtonStyle.secondary)
+
+    def _refresh(self):
+        self.label = self._label(self.panel, self.key, self.pretty)
+        self.style = self._style(self.panel, self.key)
 
     async def callback(self, interaction: discord.Interaction):
-        panel = self.panel
-        cur = str(panel.settings.get(self.key, "on")).lower()
-        new = "off" if cur in ("on", "true", "yes", "1") else "on"
-        ok, err = await panel.cache.set_setting(panel.guild_id, panel.scope_id, self.key, new)
+        new = "off" if self._is_on(self.panel, self.key) else "on"
+        ok, err = await self.panel.cache.set_setting(
+            self.panel.guild_id, self.panel.scope_id, self.key, new)
         if not ok:
             await interaction.response.send_message(f"❌ {err}", ephemeral=True)
             return
-        panel.settings[self.key] = new
-        self.label = self._label(panel, self.key)
-        await interaction.response.edit_message(view=panel)
-
-
-class _SettingSelect(discord.ui.Select):
-    def __init__(self, panel, placeholder, keys):
-        options = [discord.SelectOption(
-            label=k[:100], value=k,
-            description=_fmt_current(k, panel.settings.get(k))[:100]) for k in keys]
-        super().__init__(placeholder=placeholder, options=options,
-                         min_values=1, max_values=1)
-        self.panel = panel
-
-    async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(_SettingModal(
-            self.panel.cache, self.panel.guild_id, self.panel.scope_id, self.values[0]))
+        self.panel.settings[self.key] = new
+        self._refresh()
+        await interaction.response.edit_message(view=self.panel)
 
 
 class _PanelView(discord.ui.View):
@@ -188,14 +219,16 @@ class _PanelView(discord.ui.View):
         self.channel_id = channel_id
         self.settings = settings
         self.server_scope = server_scope
+        # Row 1: scope + the three most-flicked toggles + pricing
         self.add_item(_ScopeButton(self))
-        self.add_item(_PricingButton(self))
-        for key in ("debug", "glm_show_reasoning", "glm_tools_enabled"):
-            self.add_item(_ToggleButton(self, key))
-        glm_keys = [k for k in SETTINGS_SPEC if k.startswith("glm_")]
-        other_keys = [k for k in SETTINGS_SPEC if not k.startswith("glm_")]
-        self.add_item(_SettingSelect(self, "⚙️ Pick a GLM setting…", glm_keys))
-        self.add_item(_SettingSelect(self, "⚙️ Pick an AI setting…", other_keys))
+        for key, pretty in _TOGGLES[:3]:
+            self.add_item(_ToggleButton(self, key, pretty))
+        self.add_item(_GroupButton(self, _GROUPS[0]))
+        # Rows 2-3: remaining category forms, then the remaining toggles
+        for group in _GROUPS[1:]:
+            self.add_item(_GroupButton(self, group))
+        for key, pretty in _TOGGLES[3:]:
+            self.add_item(_ToggleButton(self, key, pretty))
 
     @property
     def scope_id(self):
@@ -236,7 +269,9 @@ class AIConfig(commands.Cog):
         settings = await self.ai_cache.get_all_settings(interaction.guild.id,
                                                         interaction.channel.id)
         await interaction.response.send_message(
-            f"⚙️ **AI settings** — <#{interaction.channel.id}>",
+            f"⚙️ **AI settings** — <#{interaction.channel.id}>\n"
+            "Toggles flip instantly (green = on). Category buttons open a form: "
+            "each field shows its current value — blank keeps it, `default` resets.",
             view=_PanelView(self.ai_cache, interaction.guild.id,
                             interaction.channel.id, settings),
             ephemeral=True)
