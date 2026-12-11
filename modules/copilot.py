@@ -304,11 +304,33 @@ _GLM_REACT_TOOL = {
     },
 }
 
+_GLM_LIST_EMOJI_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "list_server_emoji",
+        "description": "List this server's custom emoji in react-ready "
+                       "<:name:id> (or <a:name:id>) form, optionally filtered "
+                       "by a substring of the emoji name. Use when you want "
+                       "to react with, or quote, a server emoji that has not "
+                       "appeared in any message yet.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filter": {
+                    "type": "string",
+                    "description": "Case-insensitive substring to match "
+                                   "against emoji names",
+                },
+            },
+        },
+    },
+}
+
 _GLM_TOOLS = [_GLM_WEB_SEARCH_TOOL, _GLM_FETCH_URL_TOOL,
               _GLM_SEARCH_HISTORY_TOOL, _GLM_QUERY_LOG_TOOL,
               _GLM_USER_ACTIVITY_TOOL, _GLM_BOT_LOGS_TOOL,
               _GLM_RECENT_ERRORS_TOOL, _GLM_ROLE_INFO_TOOL,
-              _GLM_REACT_TOOL]
+              _GLM_REACT_TOOL, _GLM_LIST_EMOJI_TOOL]
 
 # Boundary teaching for the tools, appended to the GLM system prompt only when
 # tools are enabled — static text, so the cached system prefix stays stable for
@@ -333,7 +355,9 @@ _GLM_TOOLS_GUIDANCE = (
     "learn what a role is called. For a light ack or to react to the message "
     "being discussed, use react_to_message (emoji, plus the message's "
     "snowflake or nothing for the trigger message) — but only when a "
-    "reaction says more than a reply would."
+    "reaction says more than a reply would. If the server emoji you want has "
+    "not appeared in any message, call list_server_emoji first to get its "
+    "<:name:id> form."
 )
 
 # get_bot_logs tool: the bot's own debug log, tailed from the end.
@@ -1228,6 +1252,9 @@ RULES:
     # react_to_message cap per !glm turn: reactions are API actions, not
     # messages, but a chatty model shouldn't sprinkle them without limit.
     GLM_REACT_MAX_PER_TURN = 2
+    # list_server_emoji cap: a server with hundreds of emoji shouldn't dump
+    # its whole roster into one tool result.
+    GLM_EMOJI_LIST_CAP = 100
 
     def _message_log_path(self, guild_id: int) -> str:
         # Same per-guild archive the Logger cog writes to.
@@ -1612,6 +1639,30 @@ RULES:
         target = f"message {message.id}" if mid else "the trigger message"
         return f"Reacted {emoji} to {target}."
 
+    async def _glm_list_server_emoji(self, ctx, args: dict,
+                                     debug_parts: list, show_debug: bool) -> str:
+        """List this server's custom emoji in react-ready <:name:id> form."""
+        filter_text = str(args.get("filter") or "").strip().lower()
+        if show_debug:
+            if filter_text:
+                debug_parts.append(f'tool=list_server_emoji:"{filter_text[:40]}"')
+            else:
+                debug_parts.append("tool=list_server_emoji")
+        emojis = [e for e in ctx.guild.emojis
+                  if not filter_text or filter_text in e.name.lower()]
+        if not emojis:
+            return ("No custom emoji on this server"
+                    + (f" matching '{filter_text}'." if filter_text else "."))
+        shown = emojis[:self.GLM_EMOJI_LIST_CAP]
+        forms = [f"<{'a' if e.animated else ''}:{e.name}:{e.id}>" for e in shown]
+        out = "\n".join(forms)
+        if len(emojis) > len(shown):
+            out += f"\n... and {len(emojis) - len(shown)} more."
+        matched = f" matching '{filter_text}'" if filter_text else ""
+        header = (f"[{len(shown)} of {len(emojis)} server emoji{matched}; "
+                  "pass these strings to react_to_message]")
+        return header + "\n" + out
+
     async def _glm_tool_result(self, ctx, tool_call: dict, settings: dict,
                                debug_parts: list, show_debug: bool,
                                turn_state: dict | None = None) -> str:
@@ -1648,6 +1699,8 @@ RULES:
         if name == "react_to_message":
             return await self._glm_react_to_message(
                 ctx, args, debug_parts, show_debug, turn_state)
+        if name == "list_server_emoji":
+            return await self._glm_list_server_emoji(ctx, args, debug_parts, show_debug)
         if name != "web_search":
             if show_debug:
                 debug_parts.append(f"tool={name or '?'}:unknown")
