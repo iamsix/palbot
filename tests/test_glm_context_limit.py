@@ -1,4 +1,4 @@
-"""GLM context budget bump: python -m unittest discover -s tests -p test_glm_context_limit.py."""
+"""GLM dynamic context caps: python -m unittest discover -s tests -p test_glm_context_limit.py."""
 
 import unittest
 from types import SimpleNamespace
@@ -7,12 +7,34 @@ from unittest.mock import AsyncMock, Mock
 from modules.ai_cache import SETTINGS_SPEC
 from modules.copilot import Copilot
 from modules.llm_providers import OpenAIProvider
+from modules.llm_providers.openai import (CONTEXT_OVERHEAD_TOKENS,
+                                          _context_caps_from_models)
 
 
 class GLMContextLimitTests(unittest.IsolatedAsyncioTestCase):
-    def test_openai_provider_advertises_500k_context(self):
+    def test_no_hardcoded_context_cap(self):
         provider = OpenAIProvider(Mock())
-        self.assertEqual(provider.max_context_tokens, 500000)
+        # Nothing discovered yet: no cap, and the setting is the fallback.
+        self.assertIsNone(provider.context_limit_for("anything"))
+        self.assertEqual(provider.resolve_context_limit("m", {}), 20000)
+
+    def test_caps_parsed_from_gateway_payload(self):
+        caps = _context_caps_from_models([
+            {"id": "qwen4", "max_prompt_tokens": 100000,
+             "max_model_len": 100000},
+            {"id": "other", "max_model_len": 50000},
+            {"id": "junk"},
+        ])
+        self.assertEqual(caps, {"qwen4": 100000,
+                               "other": 50000 - CONTEXT_OVERHEAD_TOKENS})
+
+    def test_single_model_gateway_falls_back_by_alias(self):
+        provider = OpenAIProvider(Mock())
+        provider._context_limits = {"qwen4": 100000}
+        self.assertEqual(provider.context_limit_for("qwen4"), 100000)
+        self.assertEqual(provider.context_limit_for("alias"), 100000)
+        provider._context_limits = {"a": 1, "b": 2}
+        self.assertIsNone(provider.context_limit_for("c"))
 
     def test_max_context_tokens_setting_allows_500k(self):
         default_val, min_val, max_val = SETTINGS_SPEC["max_context_tokens"]
@@ -20,51 +42,75 @@ class GLMContextLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(min_val, 5000)
         self.assertEqual(default_val, 20000)  # unchanged for clai/sclai
 
-    async def test_glm_image_budget_uses_provider_limit(self):
+    def _copilot_with_cap(self, cap):
         copilot = Copilot.__new__(Copilot)
-        copilot.glm_provider = OpenAIProvider(Mock())
+        provider = OpenAIProvider(Mock())
+        provider._context_limits = {"glm": cap}
+        provider.refresh_context_limits = AsyncMock()
+        copilot.glm_provider = provider
+        return copilot
+
+    def _ctx(self):
+        author = SimpleNamespace(id=3, display_name="Alice", roles=[])
+        return SimpleNamespace(
+            guild=SimpleNamespace(id=1), author=author,
+            channel=SimpleNamespace(id=2),
+        )
+
+    async def test_glm_image_budget_uses_dynamic_cap(self):
+        copilot = self._copilot_with_cap(500000)
         copilot._collect_recent_images = AsyncMock(return_value=[
             {"url": "data:image/png;base64,AAA", "sender": "a",
              "filename": "a.png", "tokens": 300000},
         ])
-        author = SimpleNamespace(id=3, display_name="Alice", roles=[])
-        ctx = SimpleNamespace(
-            guild=SimpleNamespace(id=1), author=author,
-            channel=SimpleNamespace(id=2),
-        )
         settings = {key: spec[0] for key, spec in SETTINGS_SPEC.items()}
         settings["image_lookback"] = 10
+        settings["glm_model"] = "glm"
         debug_parts = []
-        # ~200k tokens of ask+system; under the 500k provider cap the
+        # ~200k tokens of ask+system; under the 500k gateway cap the
         # 300k-token image must be dropped only by the remainder budget,
-        # and under the old 100k fallback cap it would always drop.
+        # and under a 100k fallback cap it would always drop.
         content, system_prompt, image_tokens = await copilot._build_glm_user_content(
-            ctx, "x" * 800000, "sys", settings, debug_parts, show_debug=True)
+            self._ctx(), "x" * 800000, "sys", settings, debug_parts, show_debug=True)
         self.assertEqual(image_tokens, 0)
         self.assertIn("imgs_dropped=1(context_limit)", debug_parts)
 
-    async def test_glm_image_kept_when_within_500k(self):
-        copilot = Copilot.__new__(Copilot)
-        copilot.glm_provider = OpenAIProvider(Mock())
+    async def test_glm_image_kept_when_within_dynamic_cap(self):
+        copilot = self._copilot_with_cap(500000)
         copilot._collect_recent_images = AsyncMock(return_value=[
             {"url": "data:image/png;base64,AAA", "sender": "a",
              "filename": "a.png", "tokens": 200000},
         ])
-        author = SimpleNamespace(id=3, display_name="Alice", roles=[])
-        ctx = SimpleNamespace(
-            guild=SimpleNamespace(id=1), author=author,
-            channel=SimpleNamespace(id=2),
-        )
         settings = {key: spec[0] for key, spec in SETTINGS_SPEC.items()}
         settings["image_lookback"] = 10
+        settings["glm_model"] = "glm"
         debug_parts = []
         # ask ~10k tokens + small system prompt; 500k - ~12k leaves room
-        # for a 200k-token image (the old 100k fallback cap would drop it).
+        # for a 200k-token image (a 100k fallback cap would drop it).
         content, system_prompt, image_tokens = await copilot._build_glm_user_content(
-            ctx, "x" * 40000, "sys", settings, debug_parts, show_debug=True)
+            self._ctx(), "x" * 40000, "sys", settings, debug_parts, show_debug=True)
         self.assertEqual(image_tokens, 200000)
         self.assertIn("imgs=1(~200000tok)", debug_parts)
         self.assertNotIn("imgs_dropped", " ".join(debug_parts))
+
+    async def test_setting_fallback_when_gateway_silent(self):
+        # No discovered caps: the per-channel setting decides the budget.
+        copilot = Copilot.__new__(Copilot)
+        provider = OpenAIProvider(Mock())
+        provider.refresh_context_limits = AsyncMock()
+        copilot.glm_provider = provider
+        copilot._collect_recent_images = AsyncMock(return_value=[
+            {"url": "data:image/png;base64,AAA", "sender": "a",
+             "filename": "a.png", "tokens": 200000},
+        ])
+        settings = {key: spec[0] for key, spec in SETTINGS_SPEC.items()}
+        settings["image_lookback"] = 10
+        settings["glm_model"] = "glm"
+        settings["max_context_tokens"] = 500000
+        debug_parts = []
+        content, system_prompt, image_tokens = await copilot._build_glm_user_content(
+            self._ctx(), "x" * 40000, "sys", settings, debug_parts, show_debug=True)
+        self.assertEqual(image_tokens, 200000)
 
 
 if __name__ == "__main__":

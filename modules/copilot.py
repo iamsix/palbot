@@ -551,6 +551,8 @@ class Copilot(commands.Cog):
         self.provider = CopilotProvider(bot)
         self.glm_provider = OpenAIProvider(bot)
         self.context_gatherer = ContextGatherer(bot, self.ai_cache, self.provider)
+        # Compaction budgets the GLM model against the gateway-advertised cap.
+        self.context_gatherer.glm_provider = self.glm_provider
 
     def cog_unload(self):
         asyncio.ensure_future(self.ai_cache.close())
@@ -808,8 +810,11 @@ class Copilot(commands.Cog):
         images = await self._collect_recent_images(ctx, lookback)
         if not images:
             return ask, system_prompt, 0
-        context_limit = (getattr(self.glm_provider, "max_context_tokens", None)
-                         or settings.get("max_context_tokens", 20000))
+        # Dynamic cap from the gateway's advertised model context when known,
+        # otherwise the per-channel setting.
+        await self.glm_provider.refresh_context_limits()
+        context_limit = self.glm_provider.resolve_context_limit(
+            settings.get("glm_model", ""), settings)
         text_tokens = self.glm_provider.estimate_tokens(ask)
         system_tokens = self.glm_provider.estimate_tokens(system_prompt + _IMAGE_HINT)
         available = max(0, context_limit - text_tokens - system_tokens)

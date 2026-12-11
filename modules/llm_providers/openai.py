@@ -5,9 +5,34 @@ Supports OpenAI API-compatible endpoints (e.g., llama.cpp server, GLM-4.7 Flash)
 
 import time
 from typing import Dict, Tuple
-from aiohttp import ClientSession
+from aiohttp import ClientSession, ClientTimeout
 
 from .base import LLMProvider, estimate_tokens, calculate_cost
+
+# Headroom kept for the system prompt and reply when a gateway only
+# advertises the total conversation context (max_model_len) rather than a
+# prompt-only budget.
+CONTEXT_OVERHEAD_TOKENS = 4096
+# How long discovered context caps stay trusted before re-checking /models.
+CONTEXT_CACHE_TTL_S = 300.0
+
+
+def _context_caps_from_models(data: list) -> Dict[str, int]:
+    """Per-model prompt budgets from a /v1/models payload (qengine fields).
+
+    max_prompt_tokens is already the prompt-only budget; when a gateway only
+    advertises max_model_len (prompt + reply of one conversation), subtract
+    the overhead reserve. Models without either are skipped.
+    """
+    caps = {}
+    for entry in data or []:
+        model = entry.get("id")
+        cap = entry.get("max_prompt_tokens")
+        if cap is None and entry.get("max_model_len"):
+            cap = entry["max_model_len"] - CONTEXT_OVERHEAD_TOKENS
+        if model and cap:
+            caps[model] = int(cap)
+    return caps
 
 
 class OpenAIProvider(LLMProvider):
@@ -24,11 +49,55 @@ class OpenAIProvider(LLMProvider):
         self.bot = bot
         self.base_url = base_url
         self.api_key = api_key or "sk-no-key-required"  # Some servers don't require auth
-        # Advertised context window for budget trimming (copilot.py,
-        # context_gatherer.py). Set to None to fall back to the per-channel
-        # max_context_tokens setting. The qengine gateway serves models with
-        # ~1M-token contexts; 500k is a safe budget cap for them.
-        self.max_context_tokens = 500000
+        # Context caps discovered from the gateway (/v1/models), never hardcoded:
+        # qengine advertises max_model_len / max_prompt_tokens per model. Empty
+        # until discovered (or when the endpoint advertises nothing), in which
+        # case resolve_context_limit falls back to the per-channel setting.
+        self._context_limits: Dict[str, int] = {}
+        self._context_fetched_at = 0.0
+
+    async def refresh_context_limits(self, force: bool = False) -> Dict[str, int]:
+        """Cache the context caps the gateway advertises for its models.
+
+        Best-effort: an endpoint without qengine-style metadata simply leaves
+        the cache empty and callers fall back to configured settings.
+        """
+        now = time.monotonic()
+        if (not force and self._context_limits
+                and now - self._context_fetched_at < CONTEXT_CACHE_TTL_S):
+            return self._context_limits
+        try:
+            api_key, base_url = await self.get_auth()
+            async with ClientSession() as session:
+                async with session.get(
+                    f"{base_url}/models",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    timeout=ClientTimeout(total=5),
+                ) as resp:
+                    if resp.status != 200:
+                        return self._context_limits
+                    data = (await resp.json()).get("data") or []
+        except Exception as exc:  # unreachable gateway: keep old/empty cache
+            self.bot.logger.debug(f"glm context discovery failed: {exc}")
+            return self._context_limits
+        caps = _context_caps_from_models(data)
+        if caps:
+            self._context_limits = caps
+            self._context_fetched_at = now
+        return self._context_limits
+
+    def context_limit_for(self, model: str):
+        """The gateway-advertised prompt budget for `model`, if known."""
+        if model in self._context_limits:
+            return self._context_limits[model]
+        if len(self._context_limits) == 1:  # single-model gateway: alias-proof
+            return next(iter(self._context_limits.values()))
+        return None
+
+    def resolve_context_limit(self, model: str, settings: dict) -> int:
+        """Dynamic gateway cap wins; otherwise the per-channel setting."""
+        return (self.context_limit_for(model)
+                or settings.get("max_context_tokens", 20000))
 
     async def get_auth(self) -> Tuple[str, str]:
         """Get authentication credentials.

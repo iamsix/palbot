@@ -56,6 +56,9 @@ class GLMImageTests(unittest.IsolatedAsyncioTestCase):
             acl_is_enforced=AsyncMock(return_value=True),
         )
         self.cog.glm_provider = OpenAIProvider(bot)
+        # No gateway in tests: keep context discovery offline and the budget
+        # pinned by the per-test resolve stubs below.
+        self.cog.glm_provider.refresh_context_limits = AsyncMock()
         self.cog.glm_provider.chat = AsyncMock(return_value={
             "choices": [{"message": {
                 "content": "Bob: a picture", "reasoning_content": "Visual reasoning",
@@ -242,7 +245,8 @@ class GLMImageTests(unittest.IsolatedAsyncioTestCase):
         # Pin the advertised context window so the test's arithmetic stays
         # independent of provider defaults (provider cap would be 500k).
         self.settings["max_context_tokens"] = 5000
-        self.cog.glm_provider.max_context_tokens = 5000
+        self.cog.glm_provider.resolve_context_limit = (
+            lambda model, settings: 5000)
         old_uri = "data:image/png;base64," + base64.b64encode(b"old").decode("ascii")
         self.cog._collect_recent_images = AsyncMock(return_value=[
             {"url": old_uri, "tokens": 100}, {"url": IMAGE_URI, "tokens": 100},
@@ -350,7 +354,8 @@ class GLMImageTests(unittest.IsolatedAsyncioTestCase):
                     fixtures = self.chronological_image_fixture()
                     # Pin the advertised context window so the test's
                     # arithmetic stays independent of provider defaults.
-                    self.cog.glm_provider.max_context_tokens = 5000
+                    self.cog.glm_provider.resolve_context_limit = (
+                        lambda model, settings: 5000)
                     self.cog.glm_provider.estimate_tokens = Mock(return_value=(5000 - available) // 2)
                     payload = await self.run_command(name)
                     content = payload["messages"][1]["content"]
