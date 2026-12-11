@@ -88,7 +88,10 @@ CREATE TABLE IF NOT EXISTS 'channel_topics' (
     "channel_id" integer,
     "topic" text,
     FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
-    );    
+    );
+
+CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(user_id);
+CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(channel_id);
     """
 
 class Logger(commands.Cog):
