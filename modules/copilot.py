@@ -213,6 +213,27 @@ _GLM_BOT_LOGS_TOOL = {
     },
 }
 
+# Processing indicator for the !glm command: shown on the trigger message
+# while context gathering and the tool loop run, cleared when the reply
+# lands (or the command fails).
+GLM_THINKING_EMOJI = "🤔"
+
+
+async def _set_glm_thinking_reaction(ctx, on: bool) -> None:
+    """Show or clear the processing indicator on the !glm trigger message.
+
+    Best-effort by design: a missing Add Reactions permission (or a DM edge
+    case) must never fail the command itself.
+    """
+    try:
+        if on:
+            await ctx.message.add_reaction(GLM_THINKING_EMOJI)
+        else:
+            await ctx.message.remove_reaction(GLM_THINKING_EMOJI, ctx.me)
+    except Exception:
+        pass
+
+
 _GLM_RECENT_ERRORS_TOOL = {
     "type": "function",
     "function": {
@@ -251,10 +272,43 @@ _GLM_ROLE_INFO_TOOL = {
     },
 }
 
+_GLM_REACT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "react_to_message",
+        "description": "Attach an emoji reaction to an existing message — "
+                       "threads context without adding a new chat bubble. "
+                       "Use for light acknowledgments or to react to the "
+                       "message being discussed; prefer a normal reply when "
+                       "you have something substantive to say. Pass the "
+                       "message's snowflake (from the injected context or "
+                       "search_history), or omit it to react to the message "
+                       "that triggered this command. At most two reactions "
+                       "per turn.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "emoji": {
+                    "type": "string",
+                    "description": "Unicode emoji, or custom emoji as "
+                                   "<:name:id> / name:id",
+                },
+                "message_id": {
+                    "type": "string",
+                    "description": "Snowflake of the message to react to; "
+                                   "omit to react to the trigger message",
+                },
+            },
+            "required": ["emoji"],
+        },
+    },
+}
+
 _GLM_TOOLS = [_GLM_WEB_SEARCH_TOOL, _GLM_FETCH_URL_TOOL,
               _GLM_SEARCH_HISTORY_TOOL, _GLM_QUERY_LOG_TOOL,
               _GLM_USER_ACTIVITY_TOOL, _GLM_BOT_LOGS_TOOL,
-              _GLM_RECENT_ERRORS_TOOL, _GLM_ROLE_INFO_TOOL]
+              _GLM_RECENT_ERRORS_TOOL, _GLM_ROLE_INFO_TOOL,
+              _GLM_REACT_TOOL]
 
 # Boundary teaching for the tools, appended to the GLM system prompt only when
 # tools are enabled — static text, so the cached system prefix stays stable for
@@ -276,7 +330,10 @@ _GLM_TOOLS_GUIDANCE = (
     "— grouped error counts from the same log tail, without the raw lines. "
     "When a role mention (<@&...>) or role ID comes up, call get_role_info "
     "— the message archive stores no role names, so this is the only way to "
-    "learn what a role is called."
+    "learn what a role is called. For a light ack or to react to the message "
+    "being discussed, use react_to_message (emoji, plus the message's "
+    "snowflake or nothing for the trigger message) — but only when a "
+    "reaction says more than a reply would."
 )
 
 # get_bot_logs tool: the bot's own debug log, tailed from the end.
@@ -1168,6 +1225,9 @@ RULES:
     # Activity tool runs 3 queries; give it its own budget so the shared
     # 3s GLM_LOG_TIMEOUT_S isn't a single shared deadline across all three.
     GLM_ACTIVITY_TIMEOUT_S = 8.0
+    # react_to_message cap per !glm turn: reactions are API actions, not
+    # messages, but a chatty model shouldn't sprinkle them without limit.
+    GLM_REACT_MAX_PER_TURN = 2
 
     def _message_log_path(self, guild_id: int) -> str:
         # Same per-guild archive the Logger cog writes to.
@@ -1510,8 +1570,51 @@ RULES:
                 f"members={len(role.members)}, mentionable={role.mentionable}, "
                 f"managed={role.managed}, colour={colour}.")
 
+    async def _glm_react_to_message(self, ctx, args: dict,
+                                    debug_parts: list, show_debug: bool,
+                                    turn_state: dict | None = None) -> str:
+        """Attach an emoji reaction to a message (the trigger by default)."""
+        emoji = str(args.get("emoji") or "").strip()
+        if not emoji:
+            if show_debug:
+                debug_parts.append("tool=react_to_message:missing_emoji")
+            return "Error: react_to_message requires a non-empty 'emoji' argument."
+        used = turn_state.get("reacts", 0) if turn_state is not None else 0
+        if used >= self.GLM_REACT_MAX_PER_TURN:
+            return (f"Reaction limit reached for this turn "
+                    f"({self.GLM_REACT_MAX_PER_TURN} max). Reply in text "
+                    "instead.")
+        message = ctx.message
+        mid = str(args.get("message_id") or "").strip()
+        if mid:
+            if not mid.isdigit():
+                return (f"Could not read a message ID from {mid!r}. Pass a "
+                        "snowflake, or omit message_id to react to the "
+                        "trigger message.")
+            try:
+                message = await ctx.channel.fetch_message(int(mid))
+            except Exception as e:
+                return (f"Could not fetch message {mid} in this channel "
+                        f"({type(e).__name__}). Reactions only work on "
+                        "messages in this channel; omit message_id to react "
+                        "to the trigger message.")
+        if show_debug:
+            shown = emoji if len(emoji) <= 40 else emoji[:37] + "..."
+            debug_parts.append(f"tool=react_to_message:{shown}")
+        try:
+            await message.add_reaction(emoji)
+        except Exception as e:
+            return (f"Could not add reaction {emoji!r} "
+                    f"({type(e).__name__}: {str(e)[:120]}). Use a unicode "
+                    "emoji or a custom emoji this bot can see.")
+        if turn_state is not None:
+            turn_state["reacts"] = used + 1
+        target = f"message {message.id}" if mid else "the trigger message"
+        return f"Reacted {emoji} to {target}."
+
     async def _glm_tool_result(self, ctx, tool_call: dict, settings: dict,
-                               debug_parts: list, show_debug: bool) -> str:
+                               debug_parts: list, show_debug: bool,
+                               turn_state: dict | None = None) -> str:
         """Execute a single GLM tool call and return the tool-role content."""
         function = tool_call.get("function") or {}
         name = function.get("name", "")
@@ -1542,6 +1645,9 @@ RULES:
             return _glm_get_recent_errors(args, debug_parts, show_debug)
         if name == "get_role_info":
             return await self._glm_get_role_info(ctx, args, debug_parts, show_debug)
+        if name == "react_to_message":
+            return await self._glm_react_to_message(
+                ctx, args, debug_parts, show_debug, turn_state)
         if name != "web_search":
             if show_debug:
                 debug_parts.append(f"tool={name or '?'}:unknown")
@@ -1571,6 +1677,8 @@ RULES:
         has_tools = "tools" in payload
         rounds = 0
         usage_totals: dict = {}
+        # Per-turn state shared by tool handlers (react_to_message cap).
+        turn_state: dict = {}
 
         def accumulate(response: dict):
             usage = response.get("usage") or {}
@@ -1626,7 +1734,9 @@ RULES:
                 "tool_calls": tool_calls,
             })
             for tool_call in tool_calls:
-                content = await self._glm_tool_result(ctx, tool_call, settings, debug_parts, show_debug)
+                content = await self._glm_tool_result(
+                    ctx, tool_call, settings, debug_parts, show_debug,
+                    turn_state)
                 payload["messages"].append({
                     "role": "tool",
                     "tool_call_id": tool_call.get("id"),
@@ -1650,6 +1760,9 @@ RULES:
                     if str(glm_enabled).lower() in ("off", "false", "no", "0"):
                         return
         try:
+            # Processing indicator: the channel can see the bot working while
+            # context gathering and the tool loop run; cleared in the finally.
+            await _set_glm_thinking_reaction(ctx, True)
 
             async with ctx.channel.typing():
                 ask = self.context_gatherer.resolve_mentions(ctx, ask)
@@ -1783,6 +1896,8 @@ RULES:
             elif "404" in str(e) or "not found" in str(e).lower():
                 error_msg += "\n⚠️ Model or endpoint not found - check configuration"
             await ctx.send(error_msg)
+        finally:
+            await _set_glm_thinking_reaction(ctx, False)
 
     @commands.command()
     async def sglm(self, ctx, *, ask: str):

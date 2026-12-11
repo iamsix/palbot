@@ -231,7 +231,7 @@ class ToolRegistryTests(unittest.TestCase):
         self.assertEqual(names, ["web_search", "fetch_url", "search_history",
                                  "query_message_log", "get_user_activity",
                                  "get_bot_logs", "get_recent_errors",
-                                 "get_role_info"])
+                                 "get_role_info", "react_to_message"])
 
 
 if __name__ == "__main__":
