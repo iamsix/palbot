@@ -82,7 +82,7 @@ SETTINGS_SPEC = {
     "debug":              ("off", None, None),
     "answer_model":       ("claude-opus-4.6", None, None),
     "compact_model":      ("claude-sonnet-4.5", None, None),
-    "max_context_tokens": (20000, 5000, 100000),  # Fallback cap for main context
+    "max_context_tokens": (20000, 5000, 500000),  # Fallback cap for main context
     "max_compaction_input": (120000, 50000, 200000),  # Max tokens for compaction model input
     "system_prompt":      ("", None, None),
     "brave_api_key":      ("", None, None),
