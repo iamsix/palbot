@@ -33,16 +33,20 @@ as background context unless the question specifically asks about them.
 
 ## GLM web search tool
 
-With `glm_tools_enabled` on (default), `!glm` offers the model a native
-`web_search` tool through the OpenAI-compatible `tools` parameter. When the
-model calls it, the bot runs the same Brave (falling back to Google) search
-and page-fetch grounding as `!sglm` and feeds the results back as a tool
-message, up to `GLM_MAX_TOOL_ROUNDS` (2) tool rounds per invocation. After
-the cap, pending tool calls get a budget-exhausted note and one final
-tools-free call forces a text answer.
+With `glm_tools_enabled` on (default), `!glm` offers the model native
+OpenAI-compatible `tools`: `web_search` (query → Brave/Google search with
+page content) and `fetch_url` (a specific http(s) URL → readable page text).
+The model decides when to call them. Tool calls execute through the same
+grounding helpers as `!sglm` (`brave_api_key` global setting,
+`search_max_tokens` budget), up to `GLM_MAX_TOOL_ROUNDS` (2) tool rounds
+per invocation. After the cap, pending tool calls get a budget-exhausted
+note and one final tools-free call forces a text answer.
+
+Page fetches use curl_cffi with Chrome impersonation first (many origins
+403 plain aiohttp on TLS fingerprint alone), falling back to the shared
+aiohttp session helper.
 
 The endpoint must support tool calling. If it rejects the `tools` parameter
 (HTTP 400/404/415/422/501 mentioning "tool"), `!glm` logs a debug note and
 retries once without tools. Turn the feature off per channel with
-`!glmconfig glm_tools_enabled off`. Search still respects `brave_api_key`
-(global) and `search_max_tokens`.
+`!glmconfig glm_tools_enabled off`.

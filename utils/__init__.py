@@ -57,9 +57,19 @@ async def google_for_urls(bot, search_term, *, url_regex=None, return_full_data=
 
         return results
 
+# Realistic desktop-browser headers — sites and CDNs commonly 403 anything
+# that doesn't look like a real browser (the old 'Mozilla/5.0 PalBot' UA was
+# a dead giveaway).
+BROWSER_HEADERS = {
+    'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                   '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'),
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+}
+
 async def bs_from_url(bot, url, return_url=False, *, headers={}):
     if not headers:
-        headers = {'User-Agent': 'Mozilla/5.0 PalBot'}
+        headers = BROWSER_HEADERS
     async with bot.session.get(url, headers=headers) as resp:
         if resp.status != 200:
             print(f"bs from {url}", resp.status)
