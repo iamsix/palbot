@@ -33,6 +33,47 @@ def call(ctx, args, turn_state=None, debug=None):
         {}, debug if debug is not None else [], True, turn_state))
 
 
+class EmojiSanitizeTests(unittest.TestCase):
+    ID_POG = "248973750274359306"
+    ID_KP = "606249790522523668"
+
+    def test_mangled_forms_normalized(self):
+        cases = {
+            f"<pogchamp:{self.ID_POG}>": f"<:pogchamp:{self.ID_POG}>",
+            f"<:@Kpampus:{self.ID_KP}>": f"<:Kpampus:{self.ID_KP}>",
+            f"<@Kpampus:{self.ID_KP}>": f"<:Kpampus:{self.ID_KP}>",
+            f"<a:@party:{self.ID_KP}>": f"<a:party:{self.ID_KP}>",
+        }
+        for mangled, fixed in cases.items():
+            self.assertEqual(copilot._fix_emoji_forms(mangled), fixed)
+
+    def test_correct_forms_untouched(self):
+        for form in (f"<:pogchamp:{self.ID_POG}>", f"<a:party:{self.ID_KP}>"):
+            self.assertEqual(copilot._fix_emoji_forms(form), form)
+
+    def test_mentions_and_refs_untouched(self):
+        for text in (f"<@{self.ID_KP}>", f"<@!{self.ID_KP}>",
+                     f"<@&{self.ID_KP}>", f"<#{self.ID_KP}>",
+                     "<@Kpampus>", "plain :pepe: shorthand"):
+            self.assertEqual(copilot._fix_emoji_forms(text), text)
+
+    def test_sanitizer_applied_in_send_path(self):
+        import asyncio
+
+        class FakeCtx:
+            def __init__(self):
+                self.sent = []
+
+            async def send(self, text):
+                self.sent.append(text)
+
+        cog = copilot.Copilot.__new__(copilot.Copilot)
+        ctx = FakeCtx()
+        asyncio.run(copilot.Copilot._send_with_debug(
+            cog, ctx, f"like <pogchamp:{self.ID_POG}>", [], False))
+        self.assertEqual(ctx.sent[0], f"like <:pogchamp:{self.ID_POG}>")
+
+
 class ReactToolTests(unittest.TestCase):
     def test_tool_registered(self):
         self.assertIn(_GLM_REACT_TOOL, _GLM_TOOLS)
