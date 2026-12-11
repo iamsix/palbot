@@ -66,6 +66,15 @@ class LLMProvider(ABC):
         """
         pass
 
+    def resolve_context_limit(self, model: str, settings: dict) -> int:
+        """Context budget for `model` when the provider has no dynamic cap.
+
+        Providers whose gateway advertises per-model context (e.g. qengine via
+        /v1/models) override this; the default defers to the per-channel
+        max_context_tokens setting.
+        """
+        return settings.get("max_context_tokens", 20000)
+
 
 # Token estimation utilities
 def estimate_tokens(text: str) -> int:

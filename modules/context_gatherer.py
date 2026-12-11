@@ -35,6 +35,10 @@ class ContextGatherer:
         # provider is used for estimate_tokens() only — all providers use the
         # same len(text)//4 heuristic, so it doesn't matter which is passed.
         self.provider = provider
+        # Set by the Copilot cog: lets GLM compaction budget against the
+        # gateway-advertised cap for the GLM model. None keeps the old
+        # settings-only behavior.
+        self.glm_provider = None
 
     def resolve_mentions(self, ctx, text: str) -> str:
         """Replace Discord mention IDs with display names"""
@@ -345,7 +349,13 @@ Be detailed — this summary replaces the original messages and is the only reco
                    if compact_model == settings.get("glm_model") else None)
 
         # Use provider-specific context limits if available, otherwise fall back to settings
-        MAX_CONTEXT_TOKENS = getattr(self.provider, 'max_context_tokens', None) or settings.get("max_context_tokens", 20000)
+        # GLM compaction budgets against the gateway-advertised cap for the GLM
+        # model; other models defer to their configured setting.
+        provider = (self.glm_provider
+                    if self.glm_provider is not None
+                    and compact_model == settings.get("glm_model")
+                    else self.provider)
+        MAX_CONTEXT_TOKENS = provider.resolve_context_limit(compact_model, settings)
         MAX_COMPACTION_INPUT = getattr(self.provider, 'max_compaction_input', None) or settings.get("max_compaction_input", 120000)
 
         now = time.time()
