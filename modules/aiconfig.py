@@ -15,17 +15,18 @@ from discord.ext import commands
 
 from modules.ai_cache import (AICache, SETTINGS_SPEC, SETTINGS_HELP,
                               GLOBAL_SETTINGS, SECRET_SETTINGS)
+from modules.copilot import _GLM_TOOLS, _glm_disabled_tools
 
 BOT_ADMIN_ROLE = "Bot Admin"
 _RESET_WORDS = ("none", "reset", "clear", "default")
 
 # Instant-flip on/off settings, shown as labeled toggle buttons.
 _TOGGLES = (
-    ("debug", "🔧 Debug line"),
-    ("glm_show_reasoning", "🧠 Reasoning display"),
-    ("glm_tools_enabled", "🔧 GLM tools"),
-    ("enabled", "🤖 Clai commands"),
     ("glm_enabled", "✨ GLM commands"),
+    ("enabled", "🤖 Clai commands"),
+    ("glm_tools_enabled", "🔧 GLM tools"),
+    ("glm_show_reasoning", "🧠 Reasoning display"),
+    ("debug", "🔧 Debug line"),
     ("context", "📜 History context"),
 )
 
@@ -75,6 +76,7 @@ _HUMAN_LABELS = {
     "brave_api_key": "Brave Search API key",
     "glm_enabled": "Allow GLM commands here",
     "glm_tools_enabled": "Let GLM call tools",
+    "glm_tools_disabled": "GLM tools to hide (comma-sep)",
     "glm_show_reasoning": "Show GLM reasoning in replies",
     "glm_base_url": "GLM endpoint base URL",
     "glm_model": "GLM answer model",
@@ -212,20 +214,6 @@ class _ScopeButton(discord.ui.Button):
         await interaction.response.edit_message(view=self.panel)
 
 
-class _GroupButton(discord.ui.Button):
-    def __init__(self, panel, group):
-        label, _title, _fields = group
-        super().__init__(label=label, style=discord.ButtonStyle.secondary)
-        self.panel = panel
-        self.group = group
-
-    async def callback(self, interaction: discord.Interaction):
-        _label, title, fields = self.group
-        await interaction.response.send_modal(_GroupModal(
-            self.panel.cache, self.panel.guild_id, self.panel.scope_id,
-            title, fields, self.panel.settings))
-
-
 class _ToggleButton(discord.ui.Button):
     """Instant on/off flip for one toggle setting; label states what it is
     and whether it is currently on."""
@@ -266,6 +254,113 @@ class _ToggleButton(discord.ui.Button):
         await interaction.response.edit_message(view=self.panel)
 
 
+class _SettingsSelect(discord.ui.Select):
+    """One menu replacing the old wall of category buttons: pick a group,
+    get its grouped multi-field form."""
+
+    def __init__(self, panel):
+        super().__init__(
+            custom_id="aiconfig_settings",
+            placeholder="⚙️ Edit a settings group…",
+            options=[discord.SelectOption(label=title,
+                                          description=f"{len(fields)} settings")
+                     for title, _modal_title, fields in _GROUPS],
+            min_values=1, max_values=1)
+        self.panel = panel
+
+    async def callback(self, interaction: discord.Interaction):
+        group = next(g for g in _GROUPS if g[0] == self.values[0])
+        _label, title, fields = group
+        await interaction.response.send_modal(_GroupModal(
+            self.panel.cache, self.panel.guild_id, self.panel.scope_id,
+            title, fields, self.panel.settings))
+
+
+def _tool_description(name: str) -> str:
+    for tool in _GLM_TOOLS:
+        if tool["function"]["name"] == name:
+            return tool["function"]["description"]
+    return "Unknown tool."
+
+
+def _card_text(panel, name: str) -> str:
+    on = name not in _glm_disabled_tools(panel.settings)
+    scope = "server-wide" if panel.server_scope else f"<#{panel.channel_id}>"
+    return (f"🧩 **{name}**\n{_tool_description(name)}\n\n"
+            f"Currently: **{'on 🟢' if on else 'off ⚪️'}** for {scope}.")
+
+
+class _ToolCardButton(discord.ui.Button):
+    def __init__(self, card):
+        super().__init__(custom_id="aiconfig_tool_flip",
+                         style=discord.ButtonStyle.secondary)
+        self.card = card
+        self._refresh()
+
+    def _refresh(self):
+        on = self.card.tool not in _glm_disabled_tools(self.card.panel.settings)
+        self.label = "Turn off ⚪️" if on else "Turn on 🟢"
+        self.style = (discord.ButtonStyle.secondary if on
+                      else discord.ButtonStyle.success)
+
+    async def callback(self, interaction: discord.Interaction):
+        panel = self.card.panel
+        disabled = _glm_disabled_tools(panel.settings)
+        if self.card.tool in disabled:
+            disabled.discard(self.card.tool)
+        else:
+            disabled.add(self.card.tool)
+        new_value = ",".join(sorted(disabled))
+        ok, err = await panel.cache.set_setting(
+            panel.guild_id, panel.scope_id, "glm_tools_disabled", new_value)
+        if not ok:
+            await interaction.response.send_message(f"❌ {err}", ephemeral=True)
+            return
+        panel.settings["glm_tools_disabled"] = new_value
+        self._refresh()
+        await interaction.response.edit_message(
+            content=_card_text(panel, self.card.tool), view=self.card)
+        panel.tools_select._refresh()
+        if panel.message is not None:
+            await panel.message.edit(view=panel)
+
+
+class _ToolCardView(discord.ui.View):
+    def __init__(self, panel, tool: str):
+        super().__init__(timeout=600)
+        self.panel = panel
+        self.tool = tool
+        self.add_item(_ToolCardButton(self))
+
+
+class _ToolSelect(discord.ui.Select):
+    """Inspect or flip any single !glm tool: options show live on/off state
+    and a one-line summary; picking one opens a card with the full
+    description and a toggle."""
+
+    def __init__(self, panel):
+        super().__init__(custom_id="aiconfig_tools",
+                         placeholder="🧩 Inspect or toggle a GLM tool…")
+        self.panel = panel
+        self._refresh()
+
+    def _refresh(self):
+        disabled = _glm_disabled_tools(self.panel.settings)
+        self.options = [
+            discord.SelectOption(
+                label=f"{name} · {'ON 🟢' if name not in disabled else 'off ⚪️'}",
+                description=_tool_description(name)[:100],
+            )
+            for name in (t["function"]["name"] for t in _GLM_TOOLS)
+        ]
+
+    async def callback(self, interaction: discord.Interaction):
+        name = self.values[0]
+        await interaction.response.send_message(
+            _card_text(self.panel, name),
+            view=_ToolCardView(self.panel, name), ephemeral=True)
+
+
 class _PanelView(discord.ui.View):
     def __init__(self, cache, guild_id, channel_id, settings, server_scope=False):
         super().__init__(timeout=600)
@@ -274,16 +369,19 @@ class _PanelView(discord.ui.View):
         self.channel_id = channel_id
         self.settings = settings
         self.server_scope = server_scope
-        # Row 1: scope + the three most-flicked toggles + pricing
+        self.message = None  # set by the /aiconfig command for live refresh
+        # Row 1: scope + the four most-flicked toggles
         self.add_item(_ScopeButton(self))
-        for key, pretty in _TOGGLES[:3]:
+        for key, pretty in _TOGGLES[:4]:
             self.add_item(_ToggleButton(self, key, pretty))
-        self.add_item(_GroupButton(self, _GROUPS[0]))
-        # Rows 2-3: remaining category forms, then the remaining toggles
-        for group in _GROUPS[1:]:
-            self.add_item(_GroupButton(self, group))
-        for key, pretty in _TOGGLES[3:]:
+        # Row 2: the remaining toggles
+        for key, pretty in _TOGGLES[4:]:
             self.add_item(_ToggleButton(self, key, pretty))
+        # Rows 3-4: settings groups and per-tool controls as menus
+        self.settings_select = _SettingsSelect(self)
+        self.tools_select = _ToolSelect(self)
+        self.add_item(self.settings_select)
+        self.add_item(self.tools_select)
 
     @property
     def scope_id(self):
@@ -323,13 +421,14 @@ class AIConfig(commands.Cog):
             return
         settings = await self.ai_cache.get_all_settings(interaction.guild.id,
                                                         interaction.channel.id)
-        await interaction.response.send_message(
+        view = _PanelView(self.ai_cache, interaction.guild.id,
+                          interaction.channel.id, settings)
+        msg = await interaction.response.send_message(
             f"⚙️ **AI settings** — <#{interaction.channel.id}>\n"
-            "Toggles flip instantly (green = on). Category buttons open a form: "
-            "each field shows its current value — blank keeps it, `default` resets.",
-            view=_PanelView(self.ai_cache, interaction.guild.id,
-                            interaction.channel.id, settings),
-            ephemeral=True)
+            "Toggles flip instantly (green = on). The menus open grouped "
+            "setting forms and tool cards — each shows its current state.",
+            view=view, ephemeral=True)
+        view.message = msg
 
     async def _run_config(self, interaction: discord.Interaction, key, value,
                           title, prefix=""):

@@ -10,8 +10,9 @@ from discord.ext import commands
 
 from modules.ai_cache import AICache, SETTINGS_SPEC
 from modules.aiconfig import (AIConfig, _GROUPS, _GroupModal, _HUMAN_LABELS,
-                              _PanelView, _TOGGLES, _field_placeholder,
-                              _fmt_current, _glm_settings_autocomplete,
+                              _PanelView, _TOGGLES, _ToolCardView,
+                              _field_placeholder, _fmt_current,
+                              _glm_settings_autocomplete,
                               _settings_autocomplete)
 
 
@@ -111,7 +112,8 @@ class PanelCoverageTests(unittest.TestCase):
     def test_groups_and_toggles_cover_all_settings_exactly_once(self):
         grouped = [k for _label, _title, fields in _GROUPS for k in fields]
         toggled = [k for k, _pretty in _TOGGLES]
-        all_keys = grouped + toggled
+        # glm_tools_disabled lives in the tools menu, not a group or toggle
+        all_keys = grouped + toggled + ["glm_tools_disabled"]
         self.assertEqual(len(all_keys), len(set(all_keys)), "duplicate setting")
         self.assertEqual(set(all_keys), set(SETTINGS_SPEC), "coverage mismatch")
 
@@ -149,9 +151,9 @@ class PanelViewTests(unittest.IsolatedAsyncioTestCase):
         panel = await self._panel()
         buttons = [i for i in panel.children if isinstance(i, discord.ui.Button)]
         selects = [i for i in panel.children if isinstance(i, discord.ui.Select)]
-        # 1 scope + 6 toggles + 7 category buttons, no selects
-        self.assertEqual(len(buttons), 14)
-        self.assertEqual(len(selects), 0)
+        # 1 scope + 6 toggles; groups and tools now live in menus
+        self.assertEqual(len(buttons), 7)
+        self.assertEqual(len(selects), 2)
         self.assertEqual(panel.scope_id, 11)
 
     async def test_toggle_labels_state_the_setting_and_state(self):
@@ -189,17 +191,51 @@ class PanelViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(toggle.style, discord.ButtonStyle.secondary)
         interaction.response.edit_message.assert_awaited_once()
 
-    async def test_group_button_opens_group_modal(self):
+    async def test_settings_select_opens_group_modal(self):
         panel = await self._panel()
-        btn = next(i for i in panel.children
-                   if isinstance(i, discord.ui.Button) and "pricing" in i.label)
+        select = next(i for i in panel.children
+                      if isinstance(i, discord.ui.Select)
+                      and i.custom_id == "aiconfig_settings")
+        select._values = ["💰 GLM pricing"]
         interaction = mock_interaction()
-        await btn.callback(interaction)
+        await select.callback(interaction)
         interaction.response.send_modal.assert_awaited_once()
         modal = interaction.response.send_modal.await_args.args[0]
         self.assertIsInstance(modal, _GroupModal)
         self.assertEqual(modal.fields,
-                         ("glm_price_input", "glm_price_output", "glm_price_cache"))
+                         ("glm_price_input", "glm_price_output",
+                          "glm_price_cache"))
+
+    async def test_tools_select_shows_state_and_opens_card(self):
+        panel = await self._panel()
+        select = next(i for i in panel.children
+                      if isinstance(i, discord.ui.Select)
+                      and i.custom_id == "aiconfig_tools")
+        labels = [o.label for o in select.options]
+        self.assertIn("web_search · ON 🟢", labels)
+        await self.cache.set_setting(1, 11, "glm_tools_disabled", "web_search")
+        panel.settings["glm_tools_disabled"] = "web_search"
+        select._refresh()
+        self.assertIn("web_search · off ⚪️",
+                      [o.label for o in select.options])
+        select._values = ["get_role_info"]
+        interaction = mock_interaction()
+        await select.callback(interaction)
+        text = interaction.response.send_message.await_args.args[0]
+        self.assertIn("**get_role_info**", text)
+        self.assertIn("Currently: **on 🟢**", text)
+
+    async def test_tool_card_button_flips_disabled_list(self):
+        panel = await self._panel()
+        btn = _ToolCardView(panel, "web_search").children[0]
+        interaction = mock_interaction()
+        await btn.callback(interaction)
+        self.assertEqual(await self.cache.get_setting(1, 11, "glm_tools_disabled"),
+                         "web_search")
+        await btn.callback(interaction)
+        self.assertEqual(await self.cache.get_setting(1, 11, "glm_tools_disabled"),
+                         "")
+        self.assertEqual(interaction.response.edit_message.await_count, 2)
 
     async def test_modal_placeholders_show_current_values(self):
         panel = await self._panel()
