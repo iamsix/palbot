@@ -120,6 +120,8 @@ class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
 
         output = self.ctx.send.call_args.args[0]
         self.assertIn("Final answer", output)
+        # Debug line shows the executed search query (debug=on, admin user).
+        self.assertIn('tool=web_search:"palbot news"', output)
         # Usage logged covers both rounds (10+20 prompt, 5+8 completion).
         usage_args = self.cog.ai_cache.log_usage.call_args.args
         self.assertEqual(usage_args[3:5], (30, 13))
@@ -141,6 +143,17 @@ class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(tool_messages), 3)
         self.assertIn("Tool budget exhausted", tool_messages[2]["content"])
         self.assertIn("Done", self.ctx.send.call_args.args[0])
+
+    async def test_debug_line_truncates_long_query(self):
+        long_query = "x" * 100
+        self.cog.glm_provider.chat = AsyncMock(
+            side_effect=[tool_call_response(long_query), text_response()])
+        await self.run_glm()
+        output = self.ctx.send.call_args.args[0]
+        self.assertIn('tool=web_search:"' + "x" * 57 + '..."', output)
+        self.assertNotIn("x" * 61, output)
+        # The full query still reaches the search helper.
+        self.assertEqual(self.cog._web_search.await_args.args[1], long_query)
 
     async def test_endpoint_without_tool_support_degrades_gracefully(self):
         self.cog.glm_provider.chat = AsyncMock(side_effect=[

@@ -778,6 +778,8 @@ RULES:
         function = tool_call.get("function") or {}
         name = function.get("name", "")
         if name != "web_search":
+            if show_debug:
+                debug_parts.append(f"tool={name or '?'}:unknown")
             return f"Error: unknown tool '{name}'."
         try:
             args = json.loads(function.get("arguments") or "{}")
@@ -785,7 +787,13 @@ RULES:
             args = {}
         query = str(args.get("query") or "").strip()
         if not query:
+            if show_debug:
+                debug_parts.append("tool=web_search:missing_query")
             return "Error: web_search requires a non-empty 'query' argument."
+        if show_debug:
+            # Truncate so a long model-generated query can't dominate the debug line
+            shown = query if len(query) <= 60 else query[:57] + "..."
+            debug_parts.append(f'tool=web_search:"{shown}"')
         results = await self._web_search(ctx, query, settings, debug_parts, show_debug)
         return results or "No search results found."
 
