@@ -54,6 +54,47 @@ _GROUPS = (
       "brave_api_key")),
 )
 
+# Human-readable field labels for the grouped setting forms (≤45 chars).
+_HUMAN_LABELS = {
+    "enabled": "Allow AI commands here",
+    "context": "Feed chat history as context",
+    "compact_days": "Days of history to summarize",
+    "raw_hours": "Hours of raw recent messages",
+    "raw_max_tokens": "Raw recent-chat budget (tokens)",
+    "compact_max_tokens": "Summary target size (tokens)",
+    "recompact_raw_tokens": "Recompaction overflow trigger",
+    "search_max_tokens": "Web search result budget (tokens)",
+    "max_output_tokens": "Max answer length (tokens)",
+    "image_lookback": "Prior msgs scanned for images",
+    "debug": "Show 🔧 usage debug line",
+    "answer_model": "Answer model",
+    "compact_model": "Compaction/summary model",
+    "max_context_tokens": "Main context window cap (tokens)",
+    "max_compaction_input": "Max compaction input (tokens)",
+    "system_prompt": "Custom system prompt",
+    "brave_api_key": "Brave Search API key",
+    "glm_enabled": "Allow GLM commands here",
+    "glm_tools_enabled": "Let GLM call tools",
+    "glm_show_reasoning": "Show GLM reasoning in replies",
+    "glm_base_url": "GLM endpoint base URL",
+    "glm_model": "GLM answer model",
+    "glm_compact_model": "GLM compaction model",
+    "glm_api_key": "GLM API key",
+    "glm_max_output_tokens": "Max GLM answer length (tokens)",
+    "glm_max_thinking_tokens": "GLM thinking budget (tokens)",
+    "glm_thinking_backend": "GLM thinking engine",
+    "glm_raw_max_tokens": "GLM raw recent-chat budget",
+    "glm_compact_max_tokens": "GLM summary target size",
+    "glm_raw_hours": "GLM hours of raw messages",
+    "glm_compact_days": "GLM days of history summarized",
+    "glm_recompact_raw_tokens": "GLM recompaction overflow",
+    "glm_max_compaction_input": "Max GLM compaction input",
+    "glm_system_prompt": "GLM system prompt override",
+    "glm_price_input": "Input $/M tokens",
+    "glm_price_output": "Output $/M tokens",
+    "glm_price_cache": "Cache-read $/M tokens",
+}
+
 
 async def _is_bot_admin(bot, user) -> bool:
     """Bot owner OR has the Bot Admin role (same rule as !claiconfig)."""
@@ -98,6 +139,20 @@ def _field_placeholder(key, value):
     return (ph + " · blank = keep")[:100]
 
 
+def _chunk_lines(lines, limit=3900):
+    """Split lines into Discord-message-sized chunks."""
+    chunks, cur = [], ""
+    for line in lines:
+        if cur and len(cur) + len(line) + 1 > limit:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 def _confirm_text(key, value, channel_id):
     scope = "server" if key in GLOBAL_SETTINGS or channel_id is None else f"<#{channel_id}>"
     if key in SECRET_SETTINGS:
@@ -118,14 +173,14 @@ class _GroupModal(discord.ui.Modal):
         self.fields = fields
         for key in fields:
             self.add_item(discord.ui.TextInput(
-                label=key[:45],
+                label=_HUMAN_LABELS.get(key, key)[:45],
                 placeholder=_field_placeholder(key, settings.get(key)),
                 required=False,
                 style=(discord.TextStyle.paragraph if key.endswith("system_prompt")
                        else discord.TextStyle.short),
             ))
 
-    async def callback(self, interaction: discord.Interaction):
+    async def on_submit(self, interaction: discord.Interaction):
         lines = []
         for idx, key in enumerate(self.fields):
             raw = (self.children[idx].value or "").strip()
@@ -289,11 +344,17 @@ class AIConfig(commands.Cog):
             for k, v in settings.items():
                 if prefix and not k.startswith(prefix):
                     continue
+                desc = SETTINGS_HELP.get(k, "")
+                if desc:
+                    lines.append(f"  `{k}` — {desc}")
                 if k in SECRET_SETTINGS:
-                    lines.append(f"  `{k}`: {'✓ set' if v else '✗ not set'}")
+                    lines.append(f"      {'✓ set' if v else '✗ not set'}")
                 else:
-                    lines.append(f"  `{k}`: {_fmt_current(k, v)}")
-            await interaction.response.send_message("\n".join(lines), ephemeral=True)
+                    lines.append(f"      now: {_fmt_current(k, v)}")
+            chunks = _chunk_lines(lines)
+            await interaction.response.send_message(chunks[0], ephemeral=True)
+            for extra in chunks[1:]:
+                await interaction.followup.send(extra, ephemeral=True)
             return
         if value is None:
             await interaction.response.send_message(
