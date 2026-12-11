@@ -806,15 +806,18 @@ class Copilot(commands.Cog):
     async def _build_glm_user_content(self, ctx, ask: str, system_prompt: str, settings: dict,
                                       debug_parts: list, show_debug: bool) -> tuple[str | list, str, int]:
         """Reuse chat images while keeping their heuristic cost within the context cap."""
+        # Dynamic cap from the gateway's advertised model context when known,
+        # otherwise the per-channel setting. Surfaced in the debug footer so
+        # the resolved budget is visible from Discord.
+        await self.glm_provider.refresh_context_limits()
+        context_limit = self.glm_provider.resolve_context_limit(
+            settings.get("glm_model", ""), settings)
+        if show_debug:
+            debug_parts.append(f"ctx={context_limit}")
         lookback = settings.get("image_lookback", 10) if settings.get("context", "on") != "off" else 0
         images = await self._collect_recent_images(ctx, lookback)
         if not images:
             return ask, system_prompt, 0
-        # Dynamic cap from the gateway's advertised model context when known,
-        # otherwise the per-channel setting.
-        await self.glm_provider.refresh_context_limits()
-        context_limit = self.glm_provider.resolve_context_limit(
-            settings.get("glm_model", ""), settings)
         text_tokens = self.glm_provider.estimate_tokens(ask)
         system_tokens = self.glm_provider.estimate_tokens(system_prompt + _IMAGE_HINT)
         available = max(0, context_limit - text_tokens - system_tokens)
