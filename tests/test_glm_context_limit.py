@@ -8,6 +8,7 @@ from modules.ai_cache import SETTINGS_SPEC
 from modules.copilot import Copilot
 from modules.llm_providers import OpenAIProvider
 from modules.llm_providers.openai import (CONTEXT_OVERHEAD_TOKENS,
+                                          _caps_from_props_payload,
                                           _context_caps_from_models)
 
 
@@ -27,6 +28,30 @@ class GLMContextLimitTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(caps, {"qwen4": 100000,
                                "other": 50000 - CONTEXT_OVERHEAD_TOKENS})
+
+    def test_props_caps_parsed_llama_and_qengine(self):
+        # llama.cpp advertises only default_generation_settings.n_ctx
+        llama = _caps_from_props_payload(
+            {"model_alias": "llama",
+             "default_generation_settings": {"n_ctx": 50000}})
+        self.assertEqual(llama, {"llama": 50000 - CONTEXT_OVERHEAD_TOKENS})
+        # qengine repeats the /v1/models limit fields at the top level
+        qe = _caps_from_props_payload(
+            {"model_alias": "qwen4", "max_prompt_tokens": 100000,
+             "default_generation_settings": {"n_ctx": 100000}})
+        self.assertEqual(qe, {"qwen4": 100000})
+        self.assertEqual(_caps_from_props_payload({}), {})
+
+    async def test_props_fallback_when_models_silent(self):
+        provider = OpenAIProvider(Mock())
+        provider._get_gateway_json = AsyncMock(side_effect=[
+            {"data": []},  # /v1/models advertises nothing
+            {"model_alias": "llama",
+             "default_generation_settings": {"n_ctx": 50000}},
+        ])
+        await provider.refresh_context_limits(force=True)
+        self.assertEqual(provider.context_limit_for("llama"),
+                         50000 - CONTEXT_OVERHEAD_TOKENS)
 
     def test_single_model_gateway_falls_back_by_alias(self):
         provider = OpenAIProvider(Mock())

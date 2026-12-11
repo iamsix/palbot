@@ -35,6 +35,25 @@ def _context_caps_from_models(data: list) -> Dict[str, int]:
     return caps
 
 
+def _caps_from_props_payload(payload: dict) -> Dict[str, int]:
+    """Per-model prompt budget from a /props payload.
+
+    QEngine repeats the /v1/models limit fields at the top level; llama.cpp
+    only advertises the served context as default_generation_settings.n_ctx
+    (prompt + reply of one sequence), which gets the same overhead reserve.
+    """
+    gen = payload.get("default_generation_settings") or {}
+    cap = payload.get("max_prompt_tokens")
+    if cap is None:
+        cap = payload.get("max_model_len")
+    if cap is None and gen.get("n_ctx"):
+        cap = gen["n_ctx"] - CONTEXT_OVERHEAD_TOKENS
+    alias = payload.get("model_alias")
+    if alias and cap:
+        return {alias: int(cap)}
+    return {}
+
+
 class OpenAIProvider(LLMProvider):
     """OpenAI-compatible API provider."""
 
@@ -66,25 +85,37 @@ class OpenAIProvider(LLMProvider):
         if (not force and self._context_limits
                 and now - self._context_fetched_at < CONTEXT_CACHE_TTL_S):
             return self._context_limits
-        try:
-            api_key, base_url = await self.get_auth()
-            async with ClientSession() as session:
-                async with session.get(
-                    f"{base_url}/models",
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    timeout=ClientTimeout(total=5),
-                ) as resp:
-                    if resp.status != 200:
-                        return self._context_limits
-                    data = (await resp.json()).get("data") or []
-        except Exception as exc:  # unreachable gateway: keep old/empty cache
-            self.bot.logger.debug(f"glm context discovery failed: {exc}")
-            return self._context_limits
-        caps = _context_caps_from_models(data)
+        _api_key, base_url = await self.get_auth()
+        # /props lives at the server root; the configured base_url ends in /v1.
+        props_root = base_url[:-3] if base_url.endswith("/v1") else base_url
+        data = await self._get_gateway_json(f"{base_url}/models") or {}
+        caps = _context_caps_from_models(data.get("data") or [])
+        if not caps:
+            # llama.cpp servers carry no context metadata on /v1/models;
+            # their /props advertises the served n_ctx.
+            props = await self._get_gateway_json(f"{props_root}/props") or {}
+            caps = _caps_from_props_payload(props)
         if caps:
             self._context_limits = caps
             self._context_fetched_at = now
         return self._context_limits
+
+    async def _get_gateway_json(self, url: str):
+        """GET a gateway endpoint; None on any failure (discovery is best-effort)."""
+        try:
+            api_key, _ = await self.get_auth()
+            async with ClientSession() as session:
+                async with session.get(
+                    url,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    timeout=ClientTimeout(total=5),
+                ) as resp:
+                    if resp.status != 200:
+                        return None
+                    return await resp.json()
+        except Exception as exc:  # unreachable gateway: keep old/empty cache
+            self.bot.logger.debug(f"glm context discovery failed ({url}): {exc}")
+            return None
 
     def context_limit_for(self, model: str):
         """The gateway-advertised prompt budget for `model`, if known."""
