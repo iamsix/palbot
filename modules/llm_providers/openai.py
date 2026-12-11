@@ -24,6 +24,11 @@ class OpenAIProvider(LLMProvider):
         self.bot = bot
         self.base_url = base_url
         self.api_key = api_key or "sk-no-key-required"  # Some servers don't require auth
+        # Advertised context window for budget trimming (copilot.py,
+        # context_gatherer.py). Set to None to fall back to the per-channel
+        # max_context_tokens setting. The qengine gateway serves models with
+        # ~1M-token contexts; 500k is a safe budget cap for them.
+        self.max_context_tokens = 500000
 
     async def get_auth(self) -> Tuple[str, str]:
         """Get authentication credentials.
@@ -89,3 +94,7 @@ class OpenAIProvider(LLMProvider):
             float: Cost in USD
         """
         return calculate_cost(model, input_tokens, output_tokens, cached_tokens)
+
+    def __repr__(self):
+        return (f"OpenAIProvider(base_url={self.base_url!r}, "
+                f"max_context_tokens={self.max_context_tokens!r})")

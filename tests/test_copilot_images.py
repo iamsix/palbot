@@ -239,7 +239,10 @@ class GLMImageTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.cog.ai_cache.log_usage.call_args.args[3:5], (777, 22))
 
     async def test_image_budget_boundary_and_command_message_priority(self):
+        # Pin the advertised context window so the test's arithmetic stays
+        # independent of provider defaults (provider cap would be 500k).
         self.settings["max_context_tokens"] = 5000
+        self.cog.glm_provider.max_context_tokens = 5000
         old_uri = "data:image/png;base64," + base64.b64encode(b"old").decode("ascii")
         self.cog._collect_recent_images = AsyncMock(return_value=[
             {"url": old_uri, "tokens": 100}, {"url": IMAGE_URI, "tokens": 100},
@@ -255,7 +258,7 @@ class GLMImageTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(_IMAGE_HINT, system)
         self.assertIn("imgs_dropped=1(context_limit)", debug)
         self.cog._collect_recent_images.return_value = [{"url": IMAGE_URI, "tokens": 100}]
-        self.cog.glm_provider.estimate_tokens.return_value = 2451
+        self.cog.glm_provider.estimate_tokens.return_value = 4501
         content, system, tokens = await self.cog._build_glm_user_content(
             self.ctx, "question", "system", self.settings, [], False)
         self.assertEqual(content, "question")
@@ -345,7 +348,9 @@ class GLMImageTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(command=name, image_budget=available):
                     self.reset_calls()
                     fixtures = self.chronological_image_fixture()
-                    self.settings["max_context_tokens"] = 5000
+                    # Pin the advertised context window so the test's
+                    # arithmetic stays independent of provider defaults.
+                    self.cog.glm_provider.max_context_tokens = 5000
                     self.cog.glm_provider.estimate_tokens = Mock(return_value=(5000 - available) // 2)
                     payload = await self.run_command(name)
                     content = payload["messages"][1]["content"]
