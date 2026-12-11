@@ -234,6 +234,24 @@ async def _set_glm_thinking_reaction(ctx, on: bool) -> None:
         pass
 
 
+# Custom-emoji mentions only render when written <:name:id> or <a:name:id>.
+# The model keeps mangling the colon position (<name:id>, <:@name:id>), which
+# Discord shows as literal text, so outgoing replies normalize any
+# snowflake-shaped <...:id> token back to a renderable form. Mentions and
+# channel/role refs never match (they carry no name:digits pair).
+_EMOJI_MENTION_RE = re.compile(
+    r"<([@a:]{0,3})([A-Za-z0-9_]{2,32}):(\d{17,20})>")
+
+
+def _fix_emoji_forms(text: str) -> str:
+    """Normalize mangled custom-emoji mention forms in outgoing text."""
+    def _repl(m: re.Match) -> str:
+        flag = "a" if "a" in m.group(1) else ""
+        return f"<{flag}:{m.group(2)}:{m.group(3)}>"
+
+    return _EMOJI_MENTION_RE.sub(_repl, text)
+
+
 _GLM_RECENT_ERRORS_TOOL = {
     "type": "function",
     "function": {
@@ -1224,6 +1242,7 @@ RULES:
 
     async def _send_with_debug(self, ctx, output, debug_parts, show_debug):
         """Send output with optional debug line prepended."""
+        output = _fix_emoji_forms(output)
         if show_debug and debug_parts:
             debug_line = self._format_debug_line(debug_parts)
             await ctx.send(f"{debug_line}\n{output}"[:1980])
