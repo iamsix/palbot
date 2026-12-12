@@ -8,6 +8,7 @@ import discord
 import pickle
 import os.path
 from itertools import cycle
+from datetime import datetime
 
 # https://discordpy.readthedocs.io/en/stable/api.html#thread
 # look in to threads/parent channel
@@ -327,6 +328,9 @@ class Gemini(commands.Cog):
         try:
             async with ctx.channel.typing():
                 ask = self.resolve_mentions(ctx, ask)
+                # time-patch-v1 (palbot): per-turn clock rides the user content
+                ask = (f"{ask}\n\n"
+                       f"<current_time>{datetime.now().astimezone():%A, %Y-%m-%d %H:%M %Z}</current_time>")
                 try:
                     client = genai.Client(api_key=next(self.keys))
                     # grounding_tool = Tool(
