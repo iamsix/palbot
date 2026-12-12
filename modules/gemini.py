@@ -329,8 +329,13 @@ class Gemini(commands.Cog):
             async with ctx.channel.typing():
                 ask = self.resolve_mentions(ctx, ask)
                 # time-patch-v1 (palbot): per-turn clock rides the user content
+                now = datetime.now().astimezone()
                 ask = (f"{ask}\n\n"
-                       f"<current_time>{datetime.now().astimezone():%A, %Y-%m-%d %H:%M %Z}</current_time>")
+                       f'<current_time>{now:%A, %Y-%m-%d %H:%M %Z} (unix epoch '
+                       f"{int(now.timestamp())}). When your reply mentions a specific "
+                       "time or date, emit Discord's <t:UNIX:EPOCH:F> format (or "
+                       "<t:UNIX:EPOCH:R> for relative) using this epoch — Discord "
+                       "renders it in each viewer's local timezone.</current_time>")
                 try:
                     client = genai.Client(api_key=next(self.keys))
                     # grounding_tool = Tool(

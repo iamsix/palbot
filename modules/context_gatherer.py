@@ -660,9 +660,13 @@ RULES:
         # Placed AFTER the history sections on purpose: it rides the volatile
         # tail of the user content, so the cached prefix (system prompt +
         # compaction summary) stays byte-identical across turns.
+        now = datetime.now().astimezone()
         sections.append(
             '<context type="current_time" usage="reference">'
-            f"{datetime.now().astimezone():%A, %Y-%m-%d %H:%M %Z}"
+            f"{now:%A, %Y-%m-%d %H:%M %Z} (unix epoch {int(now.timestamp())}). "
+            "When your reply mentions a specific time or date, emit Discord's "
+            "<t:UNIX:EPOCH:F> format (or <t:UNIX:EPOCH:R> for relative) using "
+            "this epoch — Discord renders it in each viewer's local timezone."
             "</context>"
         )
         return "\n\n".join(sections) if sections else ""

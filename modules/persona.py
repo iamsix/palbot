@@ -286,8 +286,13 @@ class Persona(commands.Cog):
 </user_question>"""
 
             # time-patch-v1 (palbot): per-turn clock rides the user-content tail
+            now = datetime.now().astimezone()
             ask = (f"{ask}\n\n"
-                   f"<current_time>{datetime.now().astimezone():%A, %Y-%m-%d %H:%M %Z}</current_time>")
+                   f'<current_time>{now:%A, %Y-%m-%d %H:%M %Z} (unix epoch '
+                   f"{int(now.timestamp())}). When your reply mentions a specific "
+                   "time or date, emit Discord's <t:UNIX:EPOCH:F> format (or "
+                   "<t:UNIX:EPOCH:R> for relative) using this epoch — Discord "
+                   "renders it in each viewer's local timezone.</current_time>")
 
             payload = {
                 "model": model,
