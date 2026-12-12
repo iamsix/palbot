@@ -656,6 +656,15 @@ RULES:
             sections.append(f'<context type="mentioned_users" usage="internal_reference_only">\n{user_context}\n</context>')
         if requesting_user:
             sections.append(f'<context type="requesting_user" usage="identity">{requesting_user}</context>')
+        # time-patch-v1 (palbot): per-turn clock so the model knows "now".
+        # Placed AFTER the history sections on purpose: it rides the volatile
+        # tail of the user content, so the cached prefix (system prompt +
+        # compaction summary) stays byte-identical across turns.
+        sections.append(
+            '<context type="current_time" usage="reference">'
+            f"{datetime.now().astimezone():%A, %Y-%m-%d %H:%M %Z}"
+            "</context>"
+        )
         return "\n\n".join(sections) if sections else ""
 
 # Dummy setup since it's not a cog but an extra module used by one

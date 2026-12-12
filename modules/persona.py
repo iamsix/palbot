@@ -285,6 +285,10 @@ class Persona(commands.Cog):
 {ask}
 </user_question>"""
 
+            # time-patch-v1 (palbot): per-turn clock rides the user-content tail
+            ask = (f"{ask}\n\n"
+                   f"<current_time>{datetime.now().astimezone():%A, %Y-%m-%d %H:%M %Z}</current_time>")
+
             payload = {
                 "model": model,
                 "messages": [
