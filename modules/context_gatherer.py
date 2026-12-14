@@ -282,7 +282,10 @@ Be detailed — this summary replaces the original messages and is the only reco
             "max_tokens": compact_max_tokens + 200,  # small buffer
         }
 
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as session:
+        # 600s: summarizing a big backlog under GPU contention on the 4090
+        # routinely blew past the old 120s total, which surfaced as a blank
+        # asyncio.TimeoutError (its str() is empty) in the failure logs.
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=600)) as session:
             async with session.post(
                 f"{base_url}/chat/completions",
                 headers=headers,
@@ -357,6 +360,13 @@ Be detailed — this summary replaces the original messages and is the only reco
                     else self.provider)
         MAX_CONTEXT_TOKENS = provider.resolve_context_limit(compact_model, settings)
         MAX_COMPACTION_INPUT = getattr(self.provider, 'max_compaction_input', None) or settings.get("max_compaction_input", 120000)
+        # The summary request has to fit the compaction backend's context:
+        # the older text plus the output budget _do_compaction asks for
+        # (compact_max_tokens + 200). Trimming to MAX_COMPACTION_INPUT alone
+        # let a 57,650-token request sail past a 32,768-context backend and
+        # get rejected (the Oct/Nov overflow failures).
+        COMPACTION_INPUT_BUDGET = max(0, min(MAX_COMPACTION_INPUT, MAX_CONTEXT_TOKENS)
+                                      - compact_max_tokens - 200)
 
         now = time.time()
         compact_window_start = self._ts_to_snowflake(now - compact_days * 86400)
@@ -403,9 +413,10 @@ Be detailed — this summary replaces the original messages and is the only reco
 
                     older_text = self._format_messages(older_msgs, bot_user_id)
 
-                    # Truncate older text if it exceeds compaction model's context limit
-                    if self.provider.estimate_tokens(older_text) > MAX_COMPACTION_INPUT:
-                        older_msgs = self._trim_messages_to_budget(older_msgs, bot_user_id, MAX_COMPACTION_INPUT)
+                    # Truncate older text if it exceeds the compaction input
+                    # budget (backend context minus the output reserve)
+                    if self.provider.estimate_tokens(older_text) > COMPACTION_INPUT_BUDGET:
+                        older_msgs = self._trim_messages_to_budget(older_msgs, bot_user_id, COMPACTION_INPUT_BUDGET)
                         older_text = self._format_messages(older_msgs, bot_user_id)
 
                     if self.provider.estimate_tokens(older_text) < compact_max_tokens:
@@ -436,7 +447,7 @@ Be detailed — this summary replaces the original messages and is the only reco
 
                 except Exception as e:
                     # Keep old cache, skip re-compaction this round
-                    self.bot.logger.error(f"Re-compaction failed for #{ctx.channel.name}: {e}")
+                    self.bot.logger.error(f"Re-compaction failed for #{ctx.channel.name}: {type(e).__name__}: {e}")
                     summary = cache["summary_text"]
                     parts = [f"[Conversation summary — last {compact_days} days]\n{summary}"]
                     if raw_text:
@@ -476,9 +487,10 @@ Be detailed — this summary replaces the original messages and is the only reco
 
             older_text = self._format_messages(older_msgs, bot_user_id)
 
-            # Truncate older text if it exceeds compaction model's context limit
-            if self.provider.estimate_tokens(older_text) > MAX_COMPACTION_INPUT:
-                older_msgs = self._trim_messages_to_budget(older_msgs, bot_user_id, MAX_COMPACTION_INPUT)
+            # Truncate older text if it exceeds the compaction input budget
+            # (backend context minus the output reserve)
+            if self.provider.estimate_tokens(older_text) > COMPACTION_INPUT_BUDGET:
+                older_msgs = self._trim_messages_to_budget(older_msgs, bot_user_id, COMPACTION_INPUT_BUDGET)
                 older_text = self._format_messages(older_msgs, bot_user_id)
 
             if self.provider.estimate_tokens(older_text) < compact_max_tokens:
@@ -511,7 +523,7 @@ Be detailed — this summary replaces the original messages and is the only reco
 
             except Exception as e:
                 # Cold start failure — just use raw messages, truncated to fit
-                self.bot.logger.error(f"Cold compaction failed for #{ctx.channel.name}: {e}")
+                self.bot.logger.error(f"Cold compaction failed for #{ctx.channel.name}: {type(e).__name__}: {e}")
                 all_msgs = self._trim_messages_to_budget(all_msgs, bot_user_id, MAX_CONTEXT_TOKENS)
                 return "Recent channel conversation:\n" + self._format_messages(all_msgs, bot_user_id)
 
