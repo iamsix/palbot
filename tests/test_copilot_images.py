@@ -283,7 +283,13 @@ class GLMImageTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Alice", first["system_prompt"])
         self.assertNotIn("Zed", first["system_prompt"])
         wrapped = gatherer.wrap_context("c", "u", "Alice")
-        self.assertTrue(wrapped.endswith('<context type="requesting_user" usage="identity">Alice</context>'))
+        self.assertIn('<context type="requesting_user" usage="identity">Alice</context>', wrapped)
+        # The per-turn clock (#265) rides the volatile tail after the identity
+        # tag, so the wrapped context now closes with that live-timestamp
+        # section; pin the section rather than a fixed endswith string.
+        self.assertRegex(
+            wrapped,
+            r'<context type="current_time" usage="reference">[^<]+</context>$')
 
     async def test_failed_download_keeps_text_request(self):
         self.message.attachments = [attachment()]
