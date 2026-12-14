@@ -190,16 +190,45 @@ class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
                                arguments='{"url": "https://example.invalid/page"}'),
             text_response(),
         ])
+        # No gateway discovery in the test harness: the cap falls back to the
+        # per-channel setting, and the dynamic room lands on the max clamp.
+        self.cog.glm_provider.refresh_context_limits = AsyncMock(return_value={})
+        self.assertEqual(self.cog.glm_provider._context_limits, {})
         await self.run_glm()
 
         self.cog.fetch_page_text.assert_awaited_once_with(
-            "https://example.invalid/page", max_chars=6000)
+            "https://example.invalid/page", max_chars=60000)
         second_payload = self.cog.glm_provider.chat.call_args_list[1].args[0]
         tool_msg = second_payload["messages"][3]
         self.assertEqual(tool_msg["role"], "tool")
         self.assertEqual(tool_msg["content"], "Page text content")
         self.assertIn('tool=fetch_url:"https://example.invalid/page"',
                       self.ctx.send.call_args.args[0])
+
+    async def test_fetch_url_room_scales_with_context(self):
+        # The budget is the context cap minus what the payload already holds
+        # minus the completion reserve, in tokens, times 4 chars per token.
+        self.cog.glm_provider.refresh_context_limits = AsyncMock(return_value={})
+        self.settings["max_context_tokens"] = 50000
+        payload = {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "x" * 40000}],
+            "max_tokens": 2000,
+        }
+        used = self.cog._glm_payload_tokens(payload)  # 10000 tokens
+        self.assertEqual(used, 10000)
+        room = await self.cog._glm_fetch_room(payload, self.settings)
+        # 50000 - 10000 - 2000 = 38000 tokens * 4 = 152000 -> clamped to 60000
+        self.assertEqual(room, 60000)
+        # A fuller context shrinks the budget proportionally.
+        payload["messages"].append({"role": "user", "content": "y" * 120000})
+        room = await self.cog._glm_fetch_room(payload, self.settings)
+        # 50000 - 40000 - 2000 = 8000 tokens * 4 = 32000 chars
+        self.assertEqual(room, 32000)
+        # Nearly full context: the floor keeps the tool usable.
+        payload["messages"].append({"role": "user", "content": "z" * 200000})
+        room = await self.cog._glm_fetch_room(payload, self.settings)
+        self.assertEqual(room, self.cog.GLM_FETCH_MIN_CHARS)
 
     async def test_fetch_url_rejects_non_http_url(self):
         self.cog.glm_provider.chat = AsyncMock(side_effect=[
