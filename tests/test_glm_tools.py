@@ -159,7 +159,7 @@ class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_tool_rounds_setting_controls_cap(self):
         # The cap is a per-channel setting now, not a class constant: with 1
         # round allowed, the second tool call hits the exhausted path.
-        self.assertEqual(SETTINGS_SPEC["glm_max_tool_rounds"][0], 4)
+        self.assertEqual(SETTINGS_SPEC["glm_max_tool_rounds"][0], 20)
         self.settings["glm_max_tool_rounds"] = 1
         self.cog.glm_provider.chat = AsyncMock(side_effect=[
             tool_call_response("q1", "call_1"),
