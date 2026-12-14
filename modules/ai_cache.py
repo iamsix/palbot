@@ -96,7 +96,7 @@ SETTINGS_SPEC = {
     "glm_enabled":        ("on",  None, None),
     "glm_tools_enabled":  ("on",  None, None),
     "glm_tools_disabled": ("", None, None),
-    "glm_max_tool_rounds": (4, 1, 10),
+    "glm_max_tool_rounds": (20, 1, 50),
     "glm_show_reasoning": ("off", None, None),
     "glm_base_url":       ("https://llm.00id.net/v1", None, None),
     "glm_model":         ("GLM-4.7-Flash-Q5_K_M.gguf", None, None),

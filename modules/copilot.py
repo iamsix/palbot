@@ -1829,7 +1829,7 @@ RULES:
         """
         has_tools = "tools" in payload
         rounds = 0
-        max_rounds = settings.get("glm_max_tool_rounds", 4)
+        max_rounds = settings.get("glm_max_tool_rounds", 20)
         usage_totals: dict = {}
         # Per-turn state shared by tool handlers (react_to_message cap).
         turn_state: dict = {}
