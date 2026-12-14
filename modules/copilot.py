@@ -1278,6 +1278,12 @@ RULES:
     # tool-result text for both history tools.
     GLM_LOG_ROW_CAP = 50
     GLM_LOG_TIMEOUT_S = 3.0
+    # fetch_url page-text budget: the fixed 6000-char slice is replaced by a
+    # dynamic one scaled to the context room left at call time (see
+    # _glm_fetch_room). The floor keeps the tool useful in a tight context;
+    # the cap keeps one page from dominating a huge one.
+    GLM_FETCH_MIN_CHARS = 1000
+    GLM_FETCH_MAX_CHARS = 60000
     # Per-row REGEXP timeout: the progress handler can't interrupt inside a
     # UDF call, so a catastrophic-backtracking pattern gets its own bound.
     GLM_REGEX_TIMEOUT_S = 0.1
@@ -1712,9 +1718,53 @@ RULES:
                   "pass these strings to react_to_message]")
         return header + "\n" + out
 
+    def _glm_payload_tokens(self, payload: dict) -> int:
+        """Rough token count of the conversation held in a GLM payload.
+
+        Same len/4 heuristic the rest of the budget code uses. Image parts
+        were already fitted to the cap when the payload was built, so their
+        data-URI text is not counted here.
+        """
+        total = 0
+        for msg in payload.get("messages") or []:
+            content = msg.get("content")
+            if isinstance(content, str):
+                total += self.glm_provider.estimate_tokens(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        total += self.glm_provider.estimate_tokens(part.get("text") or "")
+        return total
+
+    async def _glm_fetch_room(self, payload: dict, settings: dict) -> int:
+        """Page-text character budget for fetch_url, scaled to the context
+        room left at this point in the tool loop.
+
+        The old fixed 6000-char slice ignored how full the context was: it
+        could overflow a nearly-full conversation or starve a nearly-empty
+        one. Instead, take the context cap (gateway-advertised when known,
+        else the per-channel setting), subtract everything the payload
+        already holds plus the completion reserve the payload itself asks
+        for, and spend the remainder on page text, clamped so the tool stays
+        useful in a tight context and a single page can't dominate a huge
+        one.
+        """
+        try:
+            await self.glm_provider.refresh_context_limits()
+            context_limit = self.glm_provider.resolve_context_limit(
+                payload.get("model", "") or settings.get("glm_model", ""), settings)
+        except Exception:
+            return 6000  # discovery failed: keep the old fixed behavior
+        used = self._glm_payload_tokens(payload)
+        reserve = int(payload.get("max_tokens") or 0)
+        room = max(0, context_limit - used - reserve)
+        return max(self.GLM_FETCH_MIN_CHARS,
+                   min(self.GLM_FETCH_MAX_CHARS, room * 4))
+
     async def _glm_tool_result(self, ctx, tool_call: dict, settings: dict,
                                debug_parts: list, show_debug: bool,
-                               turn_state: dict | None = None) -> str:
+                               turn_state: dict | None = None,
+                               payload: dict | None = None) -> str:
         """Execute a single GLM tool call and return the tool-role content."""
         function = tool_call.get("function") or {}
         name = function.get("name", "")
@@ -1731,7 +1781,8 @@ RULES:
             if show_debug:
                 shown = url if len(url) <= 60 else url[:57] + "..."
                 debug_parts.append(f'tool=fetch_url:"{shown}"')
-            text = await self.fetch_page_text(url, max_chars=6000)
+            room = await self._glm_fetch_room(payload, settings) if payload else 6000
+            text = await self.fetch_page_text(url, max_chars=room)
             return text or f"Error: could not fetch {url} (empty or non-200 response)."
         if name == "search_history":
             return await self._glm_search_history(ctx, args, debug_parts, show_debug)
@@ -1839,7 +1890,7 @@ RULES:
             for tool_call in tool_calls:
                 content = await self._glm_tool_result(
                     ctx, tool_call, settings, debug_parts, show_debug,
-                    turn_state)
+                    turn_state, payload)
                 payload["messages"].append({
                     "role": "tool",
                     "tool_call_id": tool_call.get("id"),
