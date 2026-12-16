@@ -1,6 +1,8 @@
 """file_github_issue tool: python -m unittest discover -s tests -p test_github_issue.py."""
 
 import asyncio
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -288,6 +290,49 @@ class DedupeFailureTests(unittest.TestCase):
         result = asyncio.run(github_issues.find_open_duplicate(
             _SearchSession(), "tok", "abc123def456"))
         self.assertIsNone(result)
+
+
+class ReadSourceTests(unittest.TestCase):
+    def test_reads_file_within_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "mod.py"), "w", encoding="utf-8") as f:
+                f.write("print('hello')\n")
+            with patch.object(os, "getcwd", return_value=tmp):
+                out = copilot._glm_read_source({"path": "mod.py"}, [], False)
+        self.assertIn("print('hello')", out)
+        self.assertIn("mod.py", out)
+
+    def test_rejects_path_outside_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(os, "getcwd", return_value=tmp):
+                out = copilot._glm_read_source({"path": "../secret.txt"}, [], False)
+        self.assertIn("Error", out)
+        self.assertIn("inside the bot's repo", out)
+
+    def test_missing_file_reports_gracefully(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(os, "getcwd", return_value=tmp):
+                out = copilot._glm_read_source({"path": "nope.py"}, [], False)
+        self.assertIn("no such file", out)
+
+    def test_missing_path_rejected(self):
+        out = copilot._glm_read_source({}, [], False)
+        self.assertIn("Error", out)
+
+    def test_dispatch_routes_to_handler(self):
+        cog = copilot.Copilot.__new__(copilot.Copilot)
+        debug = []
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "mod.py"), "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            with patch.object(os, "getcwd", return_value=tmp):
+                out = asyncio.run(copilot.Copilot._glm_tool_result(
+                    cog, None,
+                    {"function": {"name": "read_source",
+                                  "arguments": '{"path": "mod.py"}'}},
+                    {}, debug, True))
+        self.assertIn("x = 1", out)
+        self.assertTrue(any(d.startswith("tool=read_source:") for d in debug))
 
 
 if __name__ == "__main__":

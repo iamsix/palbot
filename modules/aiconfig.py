@@ -306,6 +306,7 @@ _TOOL_SUMMARIES = {
     "react_to_message": "Attach an emoji reaction to a message; capped at 2 per turn.",
     "list_server_emoji": "List the server's custom emoji in react-ready <:name:id> form.",
     "file_github_issue": "File a structured bug report as a GitHub issue on iamsix/palbot.",
+    "read_source": "Read a file from the bot's own source checkout to confirm a bug is still live.",
 }
 
 

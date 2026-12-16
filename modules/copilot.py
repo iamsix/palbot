@@ -395,12 +395,41 @@ _GLM_FILE_ISSUE_TOOL = {
     },
 }
 
+_GLM_READ_SOURCE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read_source",
+        "description": "Read a file from the bot's own source checkout "
+                       "(the code it is currently running). Use before "
+                       "filing a bug with file_github_issue to confirm the "
+                       "problem still exists in the current source, or to "
+                       "inspect the code path a traceback or log line names. "
+                       "Paths are relative to the repo root, e.g. "
+                       "'modules/context_gatherer.py'.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "File path relative to the repo root",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": "Max characters to return (default 20000, "
+                                   "capped at 50000)",
+                },
+            },
+            "required": ["path"],
+        },
+    },
+}
+
 _GLM_TOOLS = [_GLM_WEB_SEARCH_TOOL, _GLM_FETCH_URL_TOOL,
               _GLM_SEARCH_HISTORY_TOOL, _GLM_QUERY_LOG_TOOL,
               _GLM_USER_ACTIVITY_TOOL, _GLM_BOT_LOGS_TOOL,
               _GLM_RECENT_ERRORS_TOOL, _GLM_ROLE_INFO_TOOL,
               _GLM_REACT_TOOL, _GLM_LIST_EMOJI_TOOL,
-              _GLM_FILE_ISSUE_TOOL]
+              _GLM_FILE_ISSUE_TOOL, _GLM_READ_SOURCE_TOOL]
 
 
 def _glm_disabled_tools(settings: dict) -> set:
@@ -445,11 +474,15 @@ _GLM_TOOLS_GUIDANCE = (
     "renders as literal text. react_to_message also accepts a bare emoji "
     "name and resolves it against the server. "
     "When the bot itself is broken — a traceback from get_bot_logs or "
-    "get_recent_errors that needs a code fix — gather the evidence first, "
-    "then call file_github_issue with the verbatim error text; it files a "
-    "structured issue on the bot's repo and returns the URL, or the "
-    "existing issue if this crash is already reported. Never file without "
-    "the actual error text."
+    "get_recent_errors that needs a code fix — gather the evidence first. "
+    "Before filing, confirm the bug is still live: the debug log persists "
+    "across redeploys while the source is always current, so a stale log "
+    "entry may describe an already-fixed bug. Check the timestamps are "
+    "recent and use read_source to confirm the problem still exists in the "
+    "current source. Only then call file_github_issue with the verbatim "
+    "error text; it returns the new issue URL, or the existing issue if "
+    "this crash is already reported. Never file without the actual error "
+    "text."
 )
 
 # get_bot_logs tool: the bot's own debug log, tailed from the end.
@@ -525,6 +558,44 @@ def _glm_get_bot_logs(args: dict, debug_parts: list, show_debug: bool) -> str:
     matched = f" matching '{filter_text}'" if filter_text else ""
     return (f"[{BOT_LOG_PATH}: showing {len(selected)} of {total} records"
             f"{matched}]\n{text}")
+
+
+def _glm_read_source(args: dict, debug_parts: list, show_debug: bool) -> str:
+    """read_source tool handler: read a file from the bot's own source.
+
+    Lets the model confirm a bug still exists in the current source before
+    filing an issue. Paths are relative to the repo root (the bot's cwd);
+    traversal outside it is refused, and the result is size-capped.
+    """
+    path = str(args.get("path") or "").strip()
+    if not path:
+        return "Error: read_source needs a file path (relative to the repo root)."
+    try:
+        max_chars = int(args.get("max_chars") or 20000)
+    except (TypeError, ValueError):
+        max_chars = 20000
+    max_chars = max(1000, min(max_chars, 50000))
+    root = os.path.realpath(os.getcwd())
+    rel = path.lstrip("/\\").replace("\\", "/")
+    target = os.path.realpath(os.path.join(root, rel))
+    if target != root and not target.startswith(root + os.sep):
+        if show_debug:
+            debug_parts.append("tool=read_source:outside_repo")
+        return "Error: path must stay inside the bot's repo."
+    if show_debug:
+        debug_parts.append(f'tool=read_source:"{path[:60]}"')
+    if not os.path.isfile(target):
+        return f"Error: no such file: {path}"
+    try:
+        with open(target, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read(max_chars + 1)
+    except OSError as e:
+        return f"Error: could not read {path}: {e}"
+    truncated = len(content) > max_chars
+    content = content[:max_chars]
+    header = (f"[{path} — {len(content)} chars"
+              + (", truncated]" if truncated else "]"))
+    return header + "\n" + content
 
 
 # get_recent_errors tool: a grouped, context-cheap view of what's been
@@ -1912,6 +1983,8 @@ RULES:
         if name == "file_github_issue":
             return await self._glm_file_github_issue(
                 ctx, args, settings, debug_parts, show_debug)
+        if name == "read_source":
+            return _glm_read_source(args, debug_parts, show_debug)
         if name != "web_search":
             if show_debug:
                 debug_parts.append(f"tool={name or '?'}:unknown")
