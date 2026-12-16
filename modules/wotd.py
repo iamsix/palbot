@@ -154,7 +154,8 @@ class WotdButton(discord.ui.View):
             self.wotd.revealed = set()
             self.wotd.full_word_match = modal.fullword
             self.wotd.fwr = re.compile(f"\\b{word}\\b", flags=re.IGNORECASE)
-            self.wotd.bot.logger.info(f"New WOTD is: {word} - Fullword is: {modal.fullword}")
+            self.wotd.bot.logger.info(
+                f"New WOTD set - Fullword is: {modal.fullword}")
             self.wotd.wotd = word
             self.wotd.timestamp = datetime.now(timezone.utc)
             hinttime = 24*60*60 // len(self.wotd.wotd)
