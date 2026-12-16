@@ -52,8 +52,7 @@ class GLMImageTests(unittest.IsolatedAsyncioTestCase):
             get_all_settings=AsyncMock(return_value=self.settings),
             get_user_prompt=AsyncMock(return_value="Use friendly language"),
             log_usage=AsyncMock(),
-            acl_is_allowed=AsyncMock(return_value=False),
-            acl_is_enforced=AsyncMock(return_value=True),
+            acl_check=AsyncMock(return_value=False),
         )
         self.cog.glm_provider = OpenAIProvider(bot)
         # No gateway in tests: keep context discovery offline and the budget

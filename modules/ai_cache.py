@@ -53,11 +53,12 @@ CREATE TABLE IF NOT EXISTS usage_log (
 
 CREATE TABLE IF NOT EXISTS ai_acl (
     guild_id INTEGER NOT NULL,
+    rule_order INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
-    allowed INTEGER NOT NULL DEFAULT 1,
+    action TEXT NOT NULL DEFAULT 'allow',
     added_by INTEGER,
     added_at REAL NOT NULL,
-    PRIMARY KEY (guild_id, user_id)
+    PRIMARY KEY (guild_id, rule_order, user_id)
 );
 
 CREATE TABLE IF NOT EXISTS ai_acl_config (
@@ -238,6 +239,7 @@ class AICache:
             await self._db.executescript(SCHEMA)
             await self._db.commit()
             await self._migrate_costs()
+            await self._reset_legacy_acl()
         return self._db
 
     async def close(self):
@@ -270,6 +272,27 @@ class AICache:
         await db.execute(
             "INSERT INTO migrations (name) VALUES ('recalc_costs_v1')")
         await db.commit()
+
+    async def _reset_legacy_acl(self):
+        """Drop a pre-rules ai_acl table so the ACL starts empty.
+
+        Installs that predate the router-style rules have the old shape
+        (guild_id, user_id, allowed), whose PRIMARY KEY (guild_id, user_id)
+        can't even express a user in two rules. CREATE TABLE IF NOT EXISTS is
+        a no-op on an existing table, so a column add won't fix it. There is
+        no data migration: the legacy table is dropped and SCHEMA recreates it
+        empty, so every guild's rule list starts with no rules and no default
+        deny. An empty list fails open (everyone allowed) under acl_check, and
+        an unenforced guild is unaffected either way. The check is self-guarding
+        (the recreated table has rule_order), so it never runs twice.
+        """
+        db = self._db
+        cursor = await db.execute("PRAGMA table_info(ai_acl)")
+        cols = {row[1] for row in await cursor.fetchall()}
+        if cols and "rule_order" not in cols:
+            await db.execute("DROP TABLE ai_acl")
+            await db.executescript(SCHEMA)  # recreate ai_acl empty, new shape
+            await db.commit()
 
     # ── Cache CRUD ──────────────────────────────────────────────
 
@@ -583,6 +606,15 @@ class AICache:
         return stats
 
     # ── ACL ─────────────────────────────────────────────────────
+    # Router-style ordered rules. Each rule is one or more user IDs (or
+    # the wildcard user_id 0, meaning "everyone") plus an allow/deny
+    # action. Rules are evaluated in rule_order; the first rule whose
+    # target matches the user wins and evaluation stops. With no
+    # matching rule the ACL fails open (allow). ai_acl_config.enforced
+    # is a global kill switch: when off the rule list is ignored and
+    # everyone is allowed.
+
+    ACL_WILDCARD = 0  # user_id sentinel meaning "matches everyone"
 
     async def acl_is_enforced(self, guild_id: int) -> bool:
         """Check if ACL is enforced for this guild."""
@@ -605,47 +637,89 @@ class AICache:
 
     async def acl_check(self, guild_id: int, user_id: int) -> bool:
         """Return True if user is allowed to use AI commands.
-        If ACL is not enforced, always returns True."""
+
+        Enforcement off -> always True (kill switch). Otherwise the
+        ordered rule list is walked; the first rule matching the user
+        (their ID or the wildcard) decides, and no match fails open.
+        """
         if not await self.acl_is_enforced(guild_id):
             return True
-        return await self.acl_is_allowed(guild_id, user_id)
-
-    async def acl_is_allowed(self, guild_id: int, user_id: int) -> bool:
-        """Return True if user is explicitly on the ACL allowlist.
-        Unlike acl_check(), ignores whether enforcement is on/off."""
         db = await self.get_db()
         cursor = await db.execute(
-            "SELECT allowed FROM ai_acl WHERE guild_id = ? AND user_id = ?",
+            """SELECT action FROM ai_acl
+               WHERE guild_id = ? AND (user_id = ? OR user_id = 0)
+               ORDER BY rule_order LIMIT 1""",
             [guild_id, user_id])
         row = await cursor.fetchone()
-        return bool(row and row["allowed"])
+        if row is None:
+            return True  # fail open
+        return row["action"] == "allow"
 
-    async def acl_add(self, guild_id: int, user_id: int, added_by: int):
-        """Add a user to the ACL allowlist."""
+    async def acl_add_rule(self, guild_id: int, user_ids: list, action: str,
+                           added_by: int) -> int:
+        """Add an ordered ACL rule for one or more users (or the wildcard,
+        via user_ids=[0]). Returns the new rule_order."""
+        if action not in ("allow", "deny"):
+            raise ValueError(f"action must be 'allow' or 'deny', got {action!r}")
+        user_ids = list(dict.fromkeys(user_ids))  # dedupe, keep order
+        if not user_ids:
+            raise ValueError("user_ids must not be empty")
         db = await self.get_db()
-        await db.execute(
-            """INSERT INTO ai_acl (guild_id, user_id, allowed, added_by, added_at)
-               VALUES (?, ?, 1, ?, ?) ON CONFLICT(guild_id, user_id)
-               DO UPDATE SET allowed = 1, added_by = excluded.added_by,
-                             added_at = excluded.added_at""",
-            [guild_id, user_id, added_by, time.time()])
-        await db.commit()
+        now = time.time()
+        # BEGIN IMMEDIATE takes the write lock up front, so the MAX+1
+        # allocation and the inserts are one atomic unit — two concurrent
+        # adds can't compute the same rule_order and silently merge.
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute(
+                "SELECT COALESCE(MAX(rule_order), 0) + 1 FROM ai_acl "
+                "WHERE guild_id = ?",
+                [guild_id])
+            row = await cursor.fetchone()
+            rule_order = row[0]
+            for uid in user_ids:
+                await db.execute(
+                    """INSERT INTO ai_acl (guild_id, rule_order, user_id,
+                                           action, added_by, added_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    [guild_id, rule_order, uid, action, added_by, now])
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+        return rule_order
 
-    async def acl_remove(self, guild_id: int, user_id: int):
-        """Remove a user from the ACL."""
-        db = await self.get_db()
-        await db.execute(
-            "DELETE FROM ai_acl WHERE guild_id = ? AND user_id = ?",
-            [guild_id, user_id])
-        await db.commit()
-
-    async def acl_list(self, guild_id: int) -> list:
-        """List all ACL entries for a guild. Returns list of (user_id, added_by, added_at)."""
+    async def acl_remove_rule(self, guild_id: int, rule_order: int) -> bool:
+        """Remove an ACL rule (all rows sharing its rule_order). Returns True
+        if a rule was removed, False if that order didn't exist."""
         db = await self.get_db()
         cursor = await db.execute(
-            "SELECT user_id, added_by, added_at FROM ai_acl WHERE guild_id = ? AND allowed = 1",
+            "DELETE FROM ai_acl WHERE guild_id = ? AND rule_order = ?",
+            [guild_id, rule_order])
+        await db.commit()
+        return cursor.rowcount > 0
+
+    async def acl_list_rules(self, guild_id: int) -> list:
+        """List ACL rules in order. Each rule: {rule_order, action,
+        wildcard, user_ids}."""
+        db = await self.get_db()
+        cursor = await db.execute(
+            """SELECT rule_order, user_id, action FROM ai_acl
+               WHERE guild_id = ? ORDER BY rule_order, user_id""",
             [guild_id])
-        return await cursor.fetchall()
+        rows = await cursor.fetchall()
+        rules: dict = {}
+        for row in rows:
+            order = row["rule_order"]
+            if order not in rules:
+                rules[order] = {"rule_order": order,
+                                "action": row["action"],
+                                "wildcard": False, "user_ids": []}
+            if row["user_id"] == self.ACL_WILDCARD:
+                rules[order]["wildcard"] = True
+            else:
+                rules[order]["user_ids"].append(row["user_id"])
+        return [rules[k] for k in sorted(rules)]
 
 
 # Dummy setup since it's not a cog but an extra module used by one

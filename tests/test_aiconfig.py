@@ -275,9 +275,10 @@ class AclPanelTests(unittest.IsolatedAsyncioTestCase):
 
         self.addAsyncCleanup(_cleanup)
         self.member = SimpleNamespace(id=606249790522523668,
-                                      display_name="Kpampus")
+                                      display_name="Kpampus", name="kpampus")
         self.guild = SimpleNamespace(
             id=1,
+            members=[self.member],
             get_member=lambda uid: self.member if uid == self.member.id else None,
             fetch_member=AsyncMock(return_value=self.member))
 
@@ -319,28 +320,47 @@ class AclPanelTests(unittest.IsolatedAsyncioTestCase):
         panel = await self._panel()
         add = _AclUserModal(panel, "add")
         add.children[0]._value = f"<@{self.member.id}>"
+        add.children[1]._value = "allow"
         interaction = self._interaction()
         await add.on_submit(interaction)
-        self.assertTrue(await self.cache.acl_is_allowed(1, self.member.id))
         self.assertIn("Added", interaction.response.send_message.await_args.args[0])
+        rules = await self.cache.acl_list_rules(1)
+        self.assertEqual(len(rules), 1)
+        self.assertIn(self.member.id, rules[0]["user_ids"])
         rm = _AclUserModal(panel, "remove")
-        rm.children[0]._value = str(self.member.id)
+        rm.children[0]._value = str(rules[0]["rule_order"])
         await rm.on_submit(interaction)
-        self.assertFalse(await self.cache.acl_is_allowed(1, self.member.id))
         self.assertIn("Removed", interaction.response.send_message.await_args.args[0])
+        self.assertEqual(await self.cache.acl_list_rules(1), [])
+
+    async def test_add_by_name_resolves_member(self):
+        # The whole point of the rework: a plain name (not a mention or ID)
+        # resolves to a member and becomes a rule.
+        panel = await self._panel()
+        modal = _AclUserModal(panel, "add")
+        modal.children[0]._value = "Kpampus"
+        modal.children[1]._value = "deny"
+        interaction = self._interaction()
+        await modal.on_submit(interaction)
+        self.assertIn("Added", interaction.response.send_message.await_args.args[0])
+        rules = await self.cache.acl_list_rules(1)
+        self.assertEqual(len(rules), 1)
+        self.assertIn(self.member.id, rules[0]["user_ids"])
+        self.assertEqual(rules[0]["action"], "deny")
 
     async def test_unparseable_user_rejected(self):
         panel = await self._panel()
         modal = _AclUserModal(panel, "add")
         modal.children[0]._value = "nobody at all"
+        modal.children[1]._value = "allow"
         interaction = self._interaction()
         await modal.on_submit(interaction)
         self.assertIn("❌", interaction.response.send_message.await_args.args[0])
-        self.assertFalse(await self.cache.acl_is_allowed(1, self.member.id))
+        self.assertEqual(await self.cache.acl_list_rules(1), [])
 
     async def test_list_button_shows_member_names(self):
         panel = await self._panel()
-        await self.cache.acl_add(1, self.member.id, 99)
+        await self.cache.acl_add_rule(1, [self.member.id], "allow", 99)
         card = _AclCardView(panel, True)
         btn = next(i for i in card.children if "List" in i.label)
         interaction = self._interaction()

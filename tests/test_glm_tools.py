@@ -68,8 +68,7 @@ class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
             get_all_settings=AsyncMock(return_value=self.settings),
             get_user_prompt=AsyncMock(return_value=""),
             log_usage=AsyncMock(),
-            acl_is_allowed=AsyncMock(return_value=False),
-            acl_is_enforced=AsyncMock(return_value=True),
+            acl_check=AsyncMock(return_value=False),
         )
         self.cog.glm_provider = OpenAIProvider(bot)
         self.cog.glm_provider.chat = AsyncMock(return_value=text_response())

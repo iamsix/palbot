@@ -9,15 +9,14 @@ autocomplete on the setting name. Bot Admin gated, same rule as
 !claiconfig.
 """
 
-import re
-
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from modules.ai_cache import (AICache, SETTINGS_SPEC, SETTINGS_HELP,
                               GLOBAL_SETTINGS, SECRET_SETTINGS)
-from modules.copilot import _GLM_TOOLS, _glm_disabled_tools
+from modules.copilot import (_GLM_TOOLS, _glm_disabled_tools,
+                             render_acl_rules, resolve_ai_member)
 
 BOT_ADMIN_ROLE = "Bot Admin"
 _RESET_WORDS = ("none", "reset", "clear", "default")
@@ -396,76 +395,82 @@ class _ToolSelect(discord.ui.Select):
             view=_ToolCardView(self.panel, name), ephemeral=True)
 
 
-def _parse_user_id(raw: str):
-    """Mention or bare snowflake -> int user ID, else None."""
-    raw = raw.strip()
-    m = re.fullmatch(r"<@!?(\d{17,20})>", raw)
-    if m:
-        return int(m.group(1))
-    if re.fullmatch(r"\d{17,20}", raw):
-        return int(raw)
-    return None
-
-
 async def _acl_card_text(panel, guild, include_list=False):
     """Ephemeral card body for the AI access controls (server-wide scope)."""
     enforced = await panel.cache.acl_is_enforced(panel.guild_id)
-    entries = await panel.cache.acl_list(panel.guild_id)
-    status = "🔒 ON — allowlist only" if enforced else "🔓 OFF — everyone"
+    rules = await panel.cache.acl_list_rules(panel.guild_id)
+    status = "🔒 ON — rules enforced" if enforced else "🔓 OFF — everyone allowed"
     text = (f"🔐 **AI access** (server-wide)\n"
             f"Enforcement: **{status}**\n"
-            f"Allowlist: {len(entries)} user(s)")
+            f"Rules: {len(rules)}")
     if include_list:
-        if not entries:
-            text += "\n(empty allowlist)"
+        if not rules:
+            text += "\n(no rules — fails open, everyone allowed)"
         else:
-            lines = []
-            for entry in entries:
-                user = guild.get_member(entry["user_id"])
-                name = user.display_name if user else f"Unknown ({entry['user_id']})"
-                added_by = guild.get_member(entry["added_by"])
-                by = added_by.display_name if added_by else "Unknown"
-                lines.append(f"• **{name}** (added by {by})")
-            text += "\n" + "\n".join(lines)
+            text += "\n" + render_acl_rules(rules, guild)
     return text
 
 
 class _AclUserModal(discord.ui.Modal):
-    """Add or remove one user from the server-wide AI allowlist."""
+    """Add an AI access rule (user + allow/deny) or remove one by order."""
 
     def __init__(self, panel, action):
-        verb = "add" if action == "add" else "remove"
-        super().__init__(title=f"AI allowlist: {verb} user"[:45])
         self.panel = panel
         self.action = action
-        self.add_item(discord.ui.TextInput(
-            label="User — mention or ID",
-            placeholder="e.g. @someone or 606249790522523668",
-            required=True, max_length=64))
+        if action == "add":
+            super().__init__(title="AI access: add rule")
+            self.add_item(discord.ui.TextInput(
+                label="User — name, mention, ID, or 'wildcard'",
+                placeholder="e.g. @someone, a name, or wildcard",
+                required=True, max_length=64))
+            self.add_item(discord.ui.TextInput(
+                label="Action — allow or deny",
+                placeholder="allow", required=True, max_length=5))
+        else:
+            super().__init__(title="AI access: remove rule")
+            self.add_item(discord.ui.TextInput(
+                label="Rule order (see the list)",
+                placeholder="e.g. 1", required=True, max_length=8))
 
     async def on_submit(self, interaction: discord.Interaction):
-        uid = _parse_user_id(self.children[0].value or "")
-        if uid is None:
-            await interaction.response.send_message(
-                "❌ Pass a mention like @someone or a bare user ID.",
-                ephemeral=True)
-            return
-        try:
-            member = await interaction.guild.fetch_member(uid)
-        except Exception:
-            member = None
-        if member is None:
-            await interaction.response.send_message(
-                f"❌ Could not find user {uid} in this server.", ephemeral=True)
-            return
         if self.action == "add":
-            await self.panel.cache.acl_add(self.panel.guild_id, uid,
-                                           interaction.user.id)
-            msg = f"✅ Added **{member.display_name}** to the AI allowlist."
+            target = (self.children[0].value or "").strip()
+            act = (self.children[1].value or "").strip().lower()
+            if act not in ("allow", "deny"):
+                await interaction.response.send_message(
+                    "❌ Action must be `allow` or `deny`.", ephemeral=True)
+                return
+            if target.lower() in ("wildcard", "*", "everyone", "@everyone"):
+                order = await self.panel.cache.acl_add_rule(
+                    self.panel.guild_id, [0], act, interaction.user.id)
+                await interaction.response.send_message(
+                    f"✅ Added rule #{order}: **everyone** → {act}.", ephemeral=True)
+                return
+            member = await resolve_ai_member(interaction.guild, target)
+            if member is None:
+                await interaction.response.send_message(
+                    "❌ Couldn't resolve that user — use a mention, ID, or an "
+                    "unambiguous name.", ephemeral=True)
+                return
+            order = await self.panel.cache.acl_add_rule(
+                self.panel.guild_id, [member.id], act, interaction.user.id)
+            await interaction.response.send_message(
+                f"✅ Added rule #{order}: **{member.display_name}** → {act}.",
+                ephemeral=True)
         else:
-            await self.panel.cache.acl_remove(self.panel.guild_id, uid)
-            msg = f"❌ Removed **{member.display_name}** from the AI allowlist."
-        await interaction.response.send_message(msg, ephemeral=True)
+            try:
+                order = int((self.children[0].value or "").strip())
+            except ValueError:
+                await interaction.response.send_message(
+                    "❌ Rule order must be a number.", ephemeral=True)
+                return
+            removed = await self.panel.cache.acl_remove_rule(self.panel.guild_id, order)
+            if removed:
+                await interaction.response.send_message(
+                    f"❌ Removed rule #{order}.", ephemeral=True)
+            else:
+                await interaction.response.send_message(
+                    f"❌ No rule #{order} — check `!clai-acl list`.", ephemeral=True)
 
 
 class _AclEnforceBtn(discord.ui.Button):
