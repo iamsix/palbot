@@ -48,6 +48,8 @@ _GROUPS = (
     ("🔌 GLM endpoint", "GLM endpoint & keys",
      ("glm_base_url", "glm_api_key", "glm_system_prompt",
       "glm_max_compaction_input")),
+    ("🐛 Bug reports", "GitHub issue filing",
+     ("github_token",)),
     ("🤖 Clai model", "Clai model & output",
      ("answer_model", "compact_model", "max_output_tokens",
       "max_context_tokens", "max_compaction_input")),
@@ -78,6 +80,7 @@ _HUMAN_LABELS = {
     "max_compaction_input": "Max compaction input (tokens)",
     "system_prompt": "Custom system prompt",
     "brave_api_key": "Brave Search API key",
+    "github_token": "GitHub token (issues only)",
     "glm_enabled": "Allow GLM commands here",
     "glm_tools_enabled": "Let GLM call tools",
     "glm_tools_disabled": "GLM tools to hide (comma-sep)",
@@ -302,6 +305,7 @@ _TOOL_SUMMARIES = {
     "get_role_info": "Name and properties of a server role, by ID or @&mention.",
     "react_to_message": "Attach an emoji reaction to a message; capped at 2 per turn.",
     "list_server_emoji": "List the server's custom emoji in react-ready <:name:id> form.",
+    "file_github_issue": "File a structured bug report as a GitHub issue on iamsix/palbot.",
 }
 
 

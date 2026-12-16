@@ -6,6 +6,7 @@ import difflib
 import io
 import json
 import os
+import platform
 import re
 import regex
 import time
@@ -25,6 +26,7 @@ from modules.ai_cache import (AICache, SETTINGS_SPEC, SETTINGS_HELP,
                               glm_pricing_from_settings)
 from modules.llm_providers import CopilotProvider, OpenAIProvider
 from modules.context_gatherer import ContextGatherer
+from modules import github_issues
 
 BOT_ADMIN_ROLE = "Bot Admin"
 
@@ -344,11 +346,61 @@ _GLM_LIST_EMOJI_TOOL = {
     },
 }
 
+_GLM_FILE_ISSUE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "file_github_issue",
+        "description": "File a structured bug report as a GitHub issue on "
+                       "iamsix/palbot (this bot's own repository). Use when "
+                       "the bot itself is broken — a traceback from "
+                       "get_bot_logs or get_recent_errors that needs a code "
+                       "fix. Filing is deduplicated by error signature: a "
+                       "crash that is already reported returns the existing "
+                       "issue URL rather than a duplicate. Returns the issue "
+                       "URL on success.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "One-line symptom, e.g. '!glm fails with "
+                                   "AttributeError in copilot.py'",
+                },
+                "error": {
+                    "type": "string",
+                    "description": "The verbatim traceback or error text, "
+                                   "exactly as logged. Required.",
+                },
+                "what_happened": {
+                    "type": "string",
+                    "description": "What the user asked for and what the "
+                                   "bot did or said in reply.",
+                },
+                "repro": {
+                    "type": "string",
+                    "description": "Steps to reproduce, if known.",
+                },
+                "suspected_area": {
+                    "type": "string",
+                    "description": "File and function the traceback points "
+                                   "at, if identifiable.",
+                },
+                "ruled_out": {
+                    "type": "string",
+                    "description": "Anything already checked or ruled out.",
+                },
+            },
+            "required": ["title", "error"],
+        },
+    },
+}
+
 _GLM_TOOLS = [_GLM_WEB_SEARCH_TOOL, _GLM_FETCH_URL_TOOL,
               _GLM_SEARCH_HISTORY_TOOL, _GLM_QUERY_LOG_TOOL,
               _GLM_USER_ACTIVITY_TOOL, _GLM_BOT_LOGS_TOOL,
               _GLM_RECENT_ERRORS_TOOL, _GLM_ROLE_INFO_TOOL,
-              _GLM_REACT_TOOL, _GLM_LIST_EMOJI_TOOL]
+              _GLM_REACT_TOOL, _GLM_LIST_EMOJI_TOOL,
+              _GLM_FILE_ISSUE_TOOL]
 
 
 def _glm_disabled_tools(settings: dict) -> set:
@@ -391,7 +443,13 @@ _GLM_TOOLS_GUIDANCE = (
     "<:name:id> form. Quote server emoji exactly as <:name:id>, <a:name:id>, "
     "or the :name: shorthand — a malformed <name:id> with no leading colon "
     "renders as literal text. react_to_message also accepts a bare emoji "
-    "name and resolves it against the server."
+    "name and resolves it against the server. "
+    "When the bot itself is broken — a traceback from get_bot_logs or "
+    "get_recent_errors that needs a code fix — gather the evidence first, "
+    "then call file_github_issue with the verbatim error text; it files a "
+    "structured issue on the bot's repo and returns the URL, or the "
+    "existing issue if this crash is already reported. Never file without "
+    "the actual error text."
 )
 
 # get_bot_logs tool: the bot's own debug log, tailed from the end.
@@ -1761,6 +1819,56 @@ RULES:
         return max(self.GLM_FETCH_MIN_CHARS,
                    min(self.GLM_FETCH_MAX_CHARS, room * 4))
 
+    async def _glm_file_github_issue(self, ctx, args: dict, settings: dict,
+                                     debug_parts: list, show_debug: bool) -> str:
+        """file_github_issue: structured bug report to the bot's own repo.
+
+        The model supplies the report fields; everything around them is
+        fixed — admin gate, environment block, and the GitHub call itself.
+        """
+        # Fail closed: a missing ctx means an unknown caller, and the only
+        # thing standing between it and a write-scoped token is this gate.
+        if ctx is None or not await _check_bot_admin(ctx):
+            if show_debug:
+                debug_parts.append("tool=file_github_issue:not_admin")
+            return "Error: only the bot owner or a Bot Admin can file issues."
+        token = str(settings.get("github_token") or "").strip()
+        if not token:
+            if show_debug:
+                debug_parts.append("tool=file_github_issue:no_token")
+            return ("Error: no github_token configured. A Bot Admin must set "
+                    "the github_token setting (a fine-grained PAT with issue "
+                    "access to iamsix/palbot) via /aiconfig.")
+        title = str(args.get("title") or "").strip()
+        error = str(args.get("error") or "").strip()
+        if show_debug:
+            shown = title if len(title) <= 60 else title[:57] + "..."
+            debug_parts.append(f'tool=file_github_issue:"{shown}"')
+        env_lines = [
+            "Reported by: palbot !glm file_github_issue tool",
+            "Time (UTC): "
+            + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            f"Python: {platform.python_version()}",
+        ]
+        if ctx is not None:
+            guild = getattr(ctx, "guild", None)
+            channel = getattr(ctx, "channel", None)
+            author = getattr(ctx, "author", None)
+            if guild is not None:
+                env_lines.append(f"Server: {guild.name}")
+            if channel is not None:
+                env_lines.append(f"Channel: #{getattr(channel, 'name', '?')}")
+            if author is not None:
+                env_lines.append(
+                    f"Requested by: {author} ({getattr(author, 'id', '?')})")
+        return await github_issues.submit_bug_report(
+            token, title, error,
+            what_happened=str(args.get("what_happened") or ""),
+            repro=str(args.get("repro") or ""),
+            suspected_area=str(args.get("suspected_area") or ""),
+            ruled_out=str(args.get("ruled_out") or ""),
+            env_lines=env_lines)
+
     async def _glm_tool_result(self, ctx, tool_call: dict, settings: dict,
                                debug_parts: list, show_debug: bool,
                                turn_state: dict | None = None,
@@ -1801,6 +1909,9 @@ RULES:
                 ctx, args, debug_parts, show_debug, turn_state)
         if name == "list_server_emoji":
             return await self._glm_list_server_emoji(ctx, args, debug_parts, show_debug)
+        if name == "file_github_issue":
+            return await self._glm_file_github_issue(
+                ctx, args, settings, debug_parts, show_debug)
         if name != "web_search":
             if show_debug:
                 debug_parts.append(f"tool={name or '?'}:unknown")
