@@ -45,6 +45,57 @@ async def _check_bot_admin(ctx) -> bool:
     return any(role.name == BOT_ADMIN_ROLE for role in ctx.author.roles)
 
 
+async def resolve_ai_member(guild, query: str):
+    """Resolve a mention, snowflake, or unique name to a guild member.
+
+    Returns the member, or None when the query is a mention/ID that isn't
+    in the server, or a name that is ambiguous or not in the member cache.
+    Lets admins type a name in the ACL tools rather than hunting a snowflake.
+    """
+    query = (query or "").strip()
+    if not query:
+        return None
+    m = re.fullmatch(r"<@!?(\d{17,20})>", query)
+    if m:
+        uid = int(m.group(1))
+    elif re.fullmatch(r"\d{17,20}", query):
+        uid = int(query)
+    else:
+        uid = None
+    if uid is not None:
+        try:
+            return await guild.fetch_member(uid)
+        except Exception:
+            return guild.get_member(uid)
+    q = query.lower()
+    matches = [mem for mem in guild.members
+               if mem.name.lower() == q or mem.display_name.lower() == q]
+    if len(matches) == 1:
+        return matches[0]
+    return None  # ambiguous or not found
+
+
+def render_acl_rules(rules, guild) -> str:
+    """Render ACL rules as Discord markdown lines, one per rule.
+
+    Shared by the !clai-acl list output and the /aiconfig ACL card so the two
+    surfaces can't drift. `rules` is the list acl_list_rules returns; unknown
+    user ids fall back to a placeholder since the member may not be cached.
+    """
+    lines = []
+    for rule in rules:
+        if rule["wildcard"]:
+            target = "**everyone**"
+        else:
+            names = []
+            for uid in rule["user_ids"]:
+                user = guild.get_member(uid)
+                names.append(user.display_name if user else f"Unknown ({uid})")
+            target = ", ".join(f"**{n}**" for n in names)
+        lines.append(f"#{rule['rule_order']}: {target} → {rule['action']}")
+    return "\n".join(lines)
+
+
 _IMAGE_HINT = "\n\nImages from recent chat are included for visual context. Do NOT comment on, describe, or respond to images unless the user is clearly and specifically asking about an image. Focus on the text conversation."
 
 # Tool schemas offered to GLM when glm_tools_enabled is on;
@@ -962,20 +1013,27 @@ class Copilot(commands.Cog):
         # so toggling images on/off can't invalidate the cached prompt prefix.
         return self._build_user_content(ask, images, trailing_hint=_IMAGE_HINT if images else None), system_prompt, total
 
+    async def _ai_access_gate(self, ctx, toggle_key: str) -> bool:
+        """Shared gate for the AI commands (!clai/!sclai/!glm/!sglm).
+
+        Bot admins pass. Everyone else must clear both the server ACL and the
+        channel's AI toggle: an ACL denial replies and returns False, a toggle
+        set off returns False silently. True means the caller may run.
+        """
+        if await _check_bot_admin(ctx):
+            return True
+        if not await self.ai_cache.acl_check(ctx.guild.id, ctx.author.id):
+            await ctx.reply("🔒 You don't have access to AI commands. Ask a Bot Admin to run "
+                            "`!clai-acl add <your-mention> allow`.")
+            return False
+        toggle = await self.ai_cache.get_setting(ctx.guild.id, ctx.channel.id, toggle_key)
+        return str(toggle).lower() not in ("off", "false", "no", "0")
+
     @commands.command()
     async def clai(self, ctx, *, ask: str):
         """Ask Claude Opus 4.5 via GitHub Copilot API (with compacted channel + user context)"""
-        # Bot admins and ACL-listed users can always use AI commands regardless of other settings
-        if not await _check_bot_admin(ctx):
-            if not await self.ai_cache.acl_is_allowed(ctx.guild.id, ctx.author.id):
-                acl_enforced = await self.ai_cache.acl_is_enforced(ctx.guild.id)
-                if acl_enforced:
-                    await ctx.reply("🔒 You don't have access to AI commands. Ask a Bot Admin to run `!clai-acl add @you`.")
-                    return
-                else:
-                    enabled = await self.ai_cache.get_setting(ctx.guild.id, ctx.channel.id, "enabled")
-                    if str(enabled).lower() in ("off", "false", "no", "0"):
-                        return
+        if not await self._ai_access_gate(ctx, "enabled"):
+            return
 
         async with ctx.channel.typing():
             ask = self.context_gatherer.resolve_mentions(ctx, ask)
@@ -1214,17 +1272,8 @@ class Copilot(commands.Cog):
     @commands.command()
     async def sclai(self, ctx, *, ask: str):
         """Ask Claude Opus 4.5 with web search + compacted channel context for current events"""
-        # Bot admins and ACL-listed users can always use AI commands regardless of other settings
-        if not await _check_bot_admin(ctx):
-            if not await self.ai_cache.acl_is_allowed(ctx.guild.id, ctx.author.id):
-                acl_enforced = await self.ai_cache.acl_is_enforced(ctx.guild.id)
-                if acl_enforced:
-                    await ctx.reply("🔒 You don't have access to AI commands. Ask a Bot Admin to run `!clai-acl add @you`.")
-                    return
-                else:
-                    enabled = await self.ai_cache.get_setting(ctx.guild.id, ctx.channel.id, "enabled")
-                    if str(enabled).lower() in ("off", "false", "no", "0"):
-                        return
+        if not await self._ai_access_gate(ctx, "enabled"):
+            return
 
         async with ctx.channel.typing():
             original_ask = ask
@@ -2099,17 +2148,8 @@ RULES:
     @commands.command()
     async def glm(self, ctx, *, ask: str):
         """Ask GLM with chat context and images (controlled by context/image_lookback)"""
-        # Bot admins and ACL-listed users can always use AI commands regardless of other settings
-        if not await _check_bot_admin(ctx):
-            if not await self.ai_cache.acl_is_allowed(ctx.guild.id, ctx.author.id):
-                acl_enforced = await self.ai_cache.acl_is_enforced(ctx.guild.id)
-                if acl_enforced:
-                    await ctx.reply("🔒 You don't have access to AI commands. Ask a Bot Admin to run `!clai-acl add @you`.")
-                    return
-                else:
-                    glm_enabled = await self.ai_cache.get_setting(ctx.guild.id, ctx.channel.id, "glm_enabled")
-                    if str(glm_enabled).lower() in ("off", "false", "no", "0"):
-                        return
+        if not await self._ai_access_gate(ctx, "glm_enabled"):
+            return
         try:
             # Processing indicator: the channel can see the bot working while
             # context gathering and the tool loop run; cleared in the finally.
@@ -2253,17 +2293,8 @@ RULES:
     @commands.command()
     async def sglm(self, ctx, *, ask: str):
         """Ask GLM with web search, chat context and images (context/image_lookback)"""
-        # Bot admins and ACL-listed users can always use AI commands regardless of other settings
-        if not await _check_bot_admin(ctx):
-            if not await self.ai_cache.acl_is_allowed(ctx.guild.id, ctx.author.id):
-                acl_enforced = await self.ai_cache.acl_is_enforced(ctx.guild.id)
-                if acl_enforced:
-                    await ctx.reply("🔒 You don't have access to AI commands. Ask a Bot Admin to run `!clai-acl add @you`.")
-                    return
-                else:
-                    glm_enabled = await self.ai_cache.get_setting(ctx.guild.id, ctx.channel.id, "glm_enabled")
-                    if str(glm_enabled).lower() in ("off", "false", "no", "0"):
-                        return
+        if not await self._ai_access_gate(ctx, "glm_enabled"):
+            return
         try:
             async with ctx.channel.typing():
                 original_ask = ask
@@ -2837,9 +2868,10 @@ RULES:
         ), inline=False)
         embed.add_field(name="Maintenance (Admin)", value=(
             "`!clai-acl` — Show ACL status\n"
-            "`!clai-acl on/off` — Enable/disable allowlist\n"
-            "`!clai-acl add/remove @user` — Manage access\n"
-            "`!clai-acl list` — Show allowlist\n"
+            "`!clai-acl on/off` — Enable/disable the ACL\n"
+            "`!clai-acl add <user|wildcard> <allow|deny>` — Add a rule\n"
+            "`!clai-acl remove <order>` — Remove a rule\n"
+            "`!clai-acl list` — Show the rules\n"
             "`!claireset` — Rebuild compaction cache (this channel)\n"
             "`!claireset all` — Rebuild all channels\n"
             "`!claisummary [#channel]` — Show current compaction summary\n"
@@ -2849,21 +2881,23 @@ RULES:
 
     @commands.command(name="clai-acl")
     @is_bot_admin()
-    async def clai_acl(self, ctx, action: str = None, member: discord.Member = None):
-        """Manage AI command access list. !clai-acl on/off/add/remove/list"""
+    async def clai_acl(self, ctx, action: str = None, *args: str):
+        """Manage AI access rules. !clai-acl on/off/add/remove/list"""
         guild_id = ctx.guild.id
+        action = (action or "").lower()
 
-        if action is None:
+        if not action:
             enforced = await self.ai_cache.acl_is_enforced(guild_id)
-            status = "🔒 **ON** (allowlist mode)" if enforced else "🔓 **OFF** (open access)"
-            await ctx.reply(f"AI ACL: {status}\nUse `!clai-acl on/off/add @user/remove @user/list`")
+            status = "🔒 **ON**" if enforced else "🔓 **OFF** (open access)"
+            await ctx.reply(
+                f"AI ACL: {status}\n"
+                "Use `!clai-acl on` / `off`, `add <user|wildcard> <allow|deny>`, "
+                "`remove <order>`, `list`")
             return
-
-        action = action.lower()
 
         if action == "on":
             await self.ai_cache.acl_set_enforced(guild_id, True)
-            await ctx.reply("🔒 AI ACL **enabled** — only allowlisted users + admins can use AI commands.")
+            await ctx.reply("🔒 AI ACL **enabled** — rules are now enforced.")
             return
 
         if action == "off":
@@ -2872,39 +2906,55 @@ RULES:
             return
 
         if action == "add":
-            if not member:
-                await ctx.reply("Usage: `!clai-acl add @user`")
+            if len(args) < 2:
+                await ctx.reply("Usage: `!clai-acl add <user|wildcard> <allow|deny>`")
                 return
-            await self.ai_cache.acl_add(guild_id, member.id, ctx.author.id)
-            await ctx.reply(f"✅ Added **{member.display_name}** to AI allowlist.")
+            # The action is the last token so multi-word names work:
+            # `add John Smith allow` targets "John Smith" with action "allow".
+            act = args[-1].lower()
+            if act not in ("allow", "deny"):
+                await ctx.reply("❌ Action must be `allow` or `deny`.")
+                return
+            target = " ".join(args[:-1])
+            if target.lower() in ("wildcard", "*", "everyone", "@everyone"):
+                order = await self.ai_cache.acl_add_rule(guild_id, [0], act, ctx.author.id)
+                await ctx.reply(f"✅ Added rule #{order}: **everyone** → {act}.")
+                return
+            member = await resolve_ai_member(ctx.guild, target)
+            if member is None:
+                await ctx.reply("❌ Couldn't resolve that user — use a mention, ID, or an unambiguous name.")
+                return
+            order = await self.ai_cache.acl_add_rule(guild_id, [member.id], act, ctx.author.id)
+            await ctx.reply(f"✅ Added rule #{order}: **{member.display_name}** → {act}.")
             return
 
         if action == "remove":
-            if not member:
-                await ctx.reply("Usage: `!clai-acl remove @user`")
+            if len(args) < 1:
+                await ctx.reply("Usage: `!clai-acl remove <order>` (see `!clai-acl list`)")
                 return
-            await self.ai_cache.acl_remove(guild_id, member.id)
-            await ctx.reply(f"❌ Removed **{member.display_name}** from AI allowlist.")
+            try:
+                order = int(args[0])
+            except ValueError:
+                await ctx.reply("❌ Rule order must be a number (see `!clai-acl list`).")
+                return
+            removed = await self.ai_cache.acl_remove_rule(guild_id, order)
+            if removed:
+                await ctx.reply(f"❌ Removed rule #{order}.")
+            else:
+                await ctx.reply(f"❌ No rule #{order} — see `!clai-acl list`.")
             return
 
         if action == "list":
-            entries = await self.ai_cache.acl_list(guild_id)
+            rules = await self.ai_cache.acl_list_rules(guild_id)
             enforced = await self.ai_cache.acl_is_enforced(guild_id)
             status = "🔒 ON" if enforced else "🔓 OFF"
-            if not entries:
-                await ctx.reply(f"AI ACL ({status}): No users in allowlist.")
+            if not rules:
+                await ctx.reply(f"AI ACL ({status}): no rules — fails open (everyone allowed).")
                 return
-            lines = []
-            for entry in entries:
-                user = ctx.guild.get_member(entry["user_id"])
-                name = user.display_name if user else f"Unknown ({entry['user_id']})"
-                added_by = ctx.guild.get_member(entry["added_by"])
-                added_name = added_by.display_name if added_by else "Unknown"
-                lines.append(f"• **{name}** (added by {added_name})")
-            await ctx.reply(f"AI ACL ({status}):\n" + "\n".join(lines))
+            await ctx.reply(f"AI ACL ({status}):\n" + render_acl_rules(rules, ctx.guild))
             return
 
-        await ctx.reply("Unknown action. Use: `on`, `off`, `add @user`, `remove @user`, `list`")
+        await ctx.reply("Unknown action. Use: `on`, `off`, `add <user|wildcard> <allow|deny>`, `remove <order>`, `list`")
 
     @commands.command()
     async def claistatus(self, ctx, channel: discord.TextChannel = None):

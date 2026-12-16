@@ -198,17 +198,17 @@ class Persona(commands.Cog):
         """Core persona invocation — shared by all dynamic commands."""
         copilot = self.bot.cogs.get("Copilot")
         if copilot:
-            # Bot admins and ACL-listed users can always use AI commands regardless of other settings
+            # Bot admins bypass the AI access controls; everyone else must pass
+            # both the server ACL and this channel's AI toggle.
             if not await _check_bot_admin(ctx):
-                if not await copilot.ai_cache.acl_is_allowed(ctx.guild.id, ctx.author.id):
-                    acl_enforced = await copilot.ai_cache.acl_is_enforced(ctx.guild.id)
-                    if acl_enforced:
-                        return  # silently ignore, ACL enforced and user not on list
-                    else:
-                        settings = await copilot.ai_cache.get_all_settings(ctx.guild.id, ctx.channel.id)
-                        enabled = settings.get("enabled", "on")
-                        if enabled == "off":
-                            return  # silently ignore, same as !clai when disabled
+                if not await copilot.ai_cache.acl_check(ctx.guild.id, ctx.author.id):
+                    return  # silently ignore, ACL denies
+                settings = await copilot.ai_cache.get_all_settings(ctx.guild.id, ctx.channel.id)
+                enabled = settings.get("enabled", "on")
+                # Match the copilot gates' off-parsing so a channel set to
+                # false/no/0 silences persona commands too, not just "off".
+                if str(enabled).lower() in ("off", "false", "no", "0"):
+                    return  # silently ignore, same as !clai when disabled
 
         persona = await self._get_persona(ctx.guild.id, persona_name)
         if not persona:
