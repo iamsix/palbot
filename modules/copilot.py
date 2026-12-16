@@ -356,7 +356,7 @@ _GLM_FILE_ISSUE_TOOL = {
                        "get_bot_logs or get_recent_errors that needs a code "
                        "fix. Filing is deduplicated by error signature: a "
                        "crash that is already reported returns the existing "
-                       "issue URL Instead of a duplicate. Returns the issue "
+                       "issue URL rather than a duplicate. Returns the issue "
                        "URL on success.",
         "parameters": {
             "type": "object",
@@ -1826,7 +1826,9 @@ RULES:
         The model supplies the report fields; everything around them is
         fixed — admin gate, environment block, and the GitHub call itself.
         """
-        if ctx is not None and not await _check_bot_admin(ctx):
+        # Fail closed: a missing ctx means an unknown caller, and the only
+        # thing standing between it and a write-scoped token is this gate.
+        if ctx is None or not await _check_bot_admin(ctx):
             if show_debug:
                 debug_parts.append("tool=file_github_issue:not_admin")
             return "Error: only the bot owner or a Bot Admin can file issues."

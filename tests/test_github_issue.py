@@ -2,6 +2,7 @@
 
 import asyncio
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from modules import copilot, github_issues
@@ -23,6 +24,26 @@ class _FakeSession:
 
     async def __aexit__(self, *args):
         return False
+
+
+def _admin_ctx():
+    """A ctx that passes _check_bot_admin (owner), with guild/channel/author set."""
+    return SimpleNamespace(
+        author=SimpleNamespace(id=42, roles=[]),
+        bot=SimpleNamespace(is_owner=AsyncMock(return_value=True)),
+        guild=SimpleNamespace(name="Test Guild"),
+        channel=SimpleNamespace(name="test-channel"),
+    )
+
+
+def _non_admin_ctx():
+    """A ctx that fails _check_bot_admin (not owner, no Bot Admin role)."""
+    return SimpleNamespace(
+        author=SimpleNamespace(id=7, roles=[]),
+        bot=SimpleNamespace(is_owner=AsyncMock(return_value=False)),
+        guild=SimpleNamespace(name="Test Guild"),
+        channel=SimpleNamespace(name="test-channel"),
+    )
 
 
 class BugSignatureTests(unittest.TestCase):
@@ -130,7 +151,7 @@ class DispatchTests(unittest.TestCase):
         cog = copilot.Copilot.__new__(copilot.Copilot)
         debug = []
         out = asyncio.run(copilot.Copilot._glm_tool_result(
-            cog, None,
+            cog, _admin_ctx(),
             {"function": {"name": "file_github_issue",
                           "arguments": '{"title": "t", "error": "boom"}'}},
             {}, debug, True))
@@ -143,13 +164,130 @@ class DispatchTests(unittest.TestCase):
         with patch.object(github_issues, "submit_bug_report",
                           new=AsyncMock(return_value="Filed issue: https://x/1")):
             out = asyncio.run(copilot.Copilot._glm_tool_result(
-                cog, None,
+                cog, _admin_ctx(),
                 {"function": {"name": "file_github_issue",
                               "arguments": '{"title": "t", "error": "boom"}'}},
                 {"github_token": "tok"}, debug, True))
         self.assertIn("Filed issue", out)
         self.assertTrue(any(d.startswith("tool=file_github_issue:")
                             for d in debug))
+
+    def test_dispatch_rejects_non_admin(self):
+        cog = copilot.Copilot.__new__(copilot.Copilot)
+        debug = []
+        out = asyncio.run(copilot.Copilot._glm_tool_result(
+            cog, _non_admin_ctx(),
+            {"function": {"name": "file_github_issue",
+                          "arguments": '{"title": "t", "error": "boom"}'}},
+            {"github_token": "tok"}, debug, True))
+        self.assertIn("only the bot owner", out)
+        self.assertIn("tool=file_github_issue:not_admin", debug)
+
+    def test_dispatch_rejects_missing_ctx(self):
+        # Fail closed: an unknown caller (ctx=None) must not reach the token.
+        cog = copilot.Copilot.__new__(copilot.Copilot)
+        debug = []
+        out = asyncio.run(copilot.Copilot._glm_tool_result(
+            cog, None,
+            {"function": {"name": "file_github_issue",
+                          "arguments": '{"title": "t", "error": "boom"}'}},
+            {"github_token": "tok"}, debug, True))
+        self.assertIn("only the bot owner", out)
+        self.assertNotIn("Filed issue", out)
+
+
+class CreateIssueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_label_422_retries_once_without_label(self):
+        calls = []
+
+        async def fake_post(session, token, payload):
+            calls.append(dict(payload))
+            if "labels" in payload:
+                return 422, {"message": "Invalid labels: 'bot-reported'"}
+            return 201, {"html_url": "https://github.com/iamsix/palbot/issues/3"}
+
+        with patch.object(github_issues, "_post_issue", side_effect=fake_post):
+            ok, url = await github_issues.create_issue(None, "tok", "t", "body")
+        self.assertTrue(ok)
+        self.assertEqual(url, "https://github.com/iamsix/palbot/issues/3")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("labels", calls[0])
+        self.assertNotIn("labels", calls[1])  # retry dropped the label
+
+    async def test_401_surfaces_token_guidance(self):
+        with patch.object(github_issues, "_post_issue",
+                          new=AsyncMock(return_value=(401, {"message": "Bad credentials"}))):
+            ok, msg = await github_issues.create_issue(None, "tok", "t", "body")
+        self.assertFalse(ok)
+        self.assertIn("401", msg)
+        self.assertIn("github_token", msg)
+
+    async def test_403_surfaces_permission_guidance(self):
+        with patch.object(github_issues, "_post_issue",
+                          new=AsyncMock(return_value=(403, {"message": "Forbidden"}))):
+            ok, msg = await github_issues.create_issue(None, "tok", "t", "body")
+        self.assertFalse(ok)
+        self.assertIn("403", msg)
+
+
+class DedupeFailureTests(unittest.TestCase):
+    def test_search_non_200_does_not_block_filing(self):
+        # The documented contract: a flaky/rate-limited search (here a 403)
+        # reads as 'no duplicate' and filing proceeds. Exercises the real
+        # find_open_duplicate against a fake session, with create_issue mocked.
+        class _Resp:
+            status = 403
+
+            async def json(self, content_type=None):
+                return {"message": "Forbidden"}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _Non200Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def get(self, url, headers=None):
+                return _Resp()
+
+        with patch.object(github_issues.aiohttp, "ClientSession",
+                          lambda **kw: _Non200Session()), \
+             patch.object(github_issues, "create_issue",
+                          new=AsyncMock(return_value=(True, "https://github.com/x/9"))):
+            out = asyncio.run(github_issues.submit_bug_report(
+                "tok", "a title", TRACEBACK))
+        self.assertIn("Filed issue", out)
+        self.assertIn("https://github.com/x/9", out)
+
+    def test_find_open_duplicate_swallows_unparseable_body(self):
+        # A 200 with a non-JSON body raises ValueError inside the try; the
+        # contract says it must read as 'no duplicate', not crash the turn.
+        class _Resp:
+            status = 200
+
+            async def json(self, content_type=None):
+                raise ValueError("not json")
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _SearchSession:
+            def get(self, url, headers=None):
+                return _Resp()
+
+        result = asyncio.run(github_issues.find_open_duplicate(
+            _SearchSession(), "tok", "abc123def456"))
+        self.assertIsNone(result)
 
 
 if __name__ == "__main__":

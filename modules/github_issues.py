@@ -2,9 +2,10 @@
 
 The !glm tool never executes anything — it fills a fixed template and posts
 it through the GitHub REST API with a fine-grained PAT scoped to issues.
-Duplicate filing is prevented by a hidden signature comment derived from
-the traceback's last frame plus exception type, checked against open issues
-via the search API before posting.
+Duplicate filing is best-effort: a hidden signature comment derived from the
+traceback's last frame plus exception type is checked against open issues via
+the search API before posting. The search is advisory — a flaky or rate-limited
+search never blocks filing.
 """
 
 import hashlib
@@ -47,6 +48,17 @@ def bug_signature(error_text: str) -> str:
     return hashlib.sha256(core.encode("utf-8")).hexdigest()[:12]
 
 
+def _code_fence(text: str) -> str:
+    """A backtick fence longer than any backtick run in text, so error
+    content (which may itself contain ```) can never close the fence early
+    and leak the rest of the body as raw markdown."""
+    longest = run = 0
+    for ch in text:
+        run = run + 1 if ch == "`" else 0
+        longest = max(longest, run)
+    return "`" * max(3, longest + 1)
+
+
 def build_body(what_happened: str, error: str, repro: str,
                suspected_area: str, ruled_out: str,
                env_lines: list, sig: str) -> str:
@@ -57,9 +69,10 @@ def build_body(what_happened: str, error: str, repro: str,
         return f"## {label}\n{value if value else '_not provided_'}\n"
 
     env = "\n".join(f"- {line}" for line in env_lines) if env_lines else "_none_"
+    fence = _code_fence(error or "")
     return (
         f"{_section('What happened', what_happened)}\n"
-        f"## Error\n```\n{(error or '').strip()}\n```\n\n"
+        f"## Error\n{fence}\n{(error or '').strip()}\n{fence}\n\n"
         f"{_section('Steps to reproduce', repro)}\n"
         f"{_section('Suspected area', suspected_area)}\n"
         f"{_section('Already ruled out', ruled_out)}\n"
@@ -86,8 +99,8 @@ async def _post_issue(session, token: str, payload: dict):
 async def find_open_duplicate(session, token: str, sig: str):
     """URL of an open issue already carrying this signature, else None.
 
-    A search failure must never block filing, so any non-200 reads as
-    'no duplicate found'.
+    A search failure must never block filing: any non-200, an unparseable
+    body, or a transport error all read as 'no duplicate found'.
     """
     query = f"repo:{TARGET_REPO}+is:issue+is:open+%22bug-sig:{sig}%22"
     try:
@@ -96,9 +109,11 @@ async def find_open_duplicate(session, token: str, sig: str):
             if resp.status != 200:
                 return None
             data = await resp.json(content_type=None)
-    except (aiohttp.ClientError, TimeoutError):
+    except (aiohttp.ClientError, TimeoutError, ValueError):
         return None
-    items = (data or {}).get("items") or []
+    if not isinstance(data, dict):
+        return None
+    items = data.get("items") or []
     if items:
         return items[0].get("html_url")
     return None
@@ -150,6 +165,14 @@ async def submit_bug_report(token: str, title: str, error: str,
         return ("Error: file_github_issue needs the verbatim error or "
                 "traceback text — pull it from get_bot_logs if you have "
                 "not already.")
+    # Cap model-supplied field lengths so an over-long paste degrades into a
+    # readable issue rather than blowing the GitHub body limit with a 422.
+    title = title[:256]
+    error = error[:30000]
+    what_happened = (what_happened or "")[:4000]
+    repro = (repro or "")[:4000]
+    suspected_area = (suspected_area or "")[:2000]
+    ruled_out = (ruled_out or "")[:2000]
     sig = bug_signature(error)
     timeout = aiohttp.ClientTimeout(total=30)
     try:
