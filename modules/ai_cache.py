@@ -93,6 +93,7 @@ SETTINGS_SPEC = {
     "max_compaction_input": (120000, 50000, 200000),  # Max tokens for compaction model input
     "system_prompt":      ("", None, None),
     "brave_api_key":      ("", None, None),
+    "github_token":       ("", None, None),
     "glm_enabled":        ("on",  None, None),
     "glm_tools_enabled":  ("on",  None, None),
     "glm_tools_disabled": ("", None, None),
@@ -118,10 +119,10 @@ SETTINGS_SPEC = {
 }
 
 # Settings that are stored guild-wide (channel_id=NULL), not per-channel
-GLOBAL_SETTINGS = {"brave_api_key", "glm_api_key"}
+GLOBAL_SETTINGS = {"brave_api_key", "glm_api_key", "github_token"}
 
 # Settings whose values should be hidden in !claiconfig output
-SECRET_SETTINGS = {"brave_api_key", "glm_api_key"}
+SECRET_SETTINGS = {"brave_api_key", "glm_api_key", "github_token"}
 
 # Settings with a fixed set of allowed values; validated and normalized (strip/lower) on store
 ENUM_SETTINGS = {"glm_thinking_backend": ("off", "strata")}
@@ -144,6 +145,7 @@ SETTINGS_HELP = {
     "max_compaction_input": "Maximum tokens for compaction model input",
     "system_prompt":      "Custom system prompt (replaces default when set)",
     "brave_api_key":      "Brave Search API key for !sclai (global, falls back to Google if unset)",
+    "github_token":       "GitHub fine-grained PAT for the !glm file_github_issue tool (global; needs issue access to iamsix/palbot)",
     "glm_enabled":        "Enable/disable !glm command in this channel (on/off)",
     "glm_tools_enabled":  "Master switch: let !glm call any tools at all (on/off)",
     "glm_tools_disabled": "Comma-separated !glm tool names to hide from the model (empty = all enabled)",

@@ -232,7 +232,7 @@ class ToolRegistryTests(unittest.TestCase):
                                  "query_message_log", "get_user_activity",
                                  "get_bot_logs", "get_recent_errors",
                                  "get_role_info", "react_to_message",
-                                 "list_server_emoji"])
+                                 "list_server_emoji", "file_github_issue"])
 
     def test_enabled_tools_respects_disabled_setting(self):
         from modules.copilot import _glm_enabled_tools, _GLM_TOOLS
