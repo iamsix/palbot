@@ -72,6 +72,15 @@ class GoogleCommandEmptyTests(unittest.IsolatedAsyncioTestCase):
         ctx.send.assert_awaited_once()
         self.assertIn("No results found", ctx.send.await_args.args[0])
 
+    async def test_api_failure_sends_graceful_message(self):
+        # A non-200 makes google_for_urls return None (not []). The guard
+        # must catch that too, so the command doesn't crash on API failure.
+        cog = self._cog(None)
+        ctx = SimpleNamespace(invoked_with="google", send=AsyncMock())
+        await Internets.google.callback(cog, ctx, searchterm="test query")
+        ctx.send.assert_awaited_once()
+        self.assertIn("No results found", ctx.send.await_args.args[0])
+
     async def test_results_sends_snippet(self):
         cog = self._cog([{"snippet": "a snippet", "link": "http://x.com"}])
         ctx = SimpleNamespace(invoked_with="google", send=AsyncMock())

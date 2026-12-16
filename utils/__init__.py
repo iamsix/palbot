@@ -44,7 +44,7 @@ async def google_for_urls(bot, search_term, *, url_regex=None, return_full_data=
             return
         if return_full_data:
             # A 200 with zero results has no 'items' key; return an empty
-            # list rather than raising KeyError on the hard index below.
+            # list rather than raising KeyError in callers that index it.
             return json.get('items', [])
         if 'items' not in json:
             return None
