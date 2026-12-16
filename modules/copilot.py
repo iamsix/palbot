@@ -1150,6 +1150,8 @@ class Copilot(commands.Cog):
                 except Exception as e:
                     if show_debug:
                         debug_parts.append(f"search:brave_err({e})")
+                    self.bot.logger.warning(
+                        f"Brave search failed, falling back to Google: {e}")
                     search_results = None
                     search_engine = "google"
                     search_results = await self.bot.utils.google_for_urls(
@@ -2017,6 +2019,13 @@ RULES:
         usage_totals: dict = {}
         # Per-turn state shared by tool handlers (react_to_message cap).
         turn_state: dict = {}
+        # Tool names called this turn, for the end-of-turn log summary.
+        tools_used: list = []
+
+        def log_tools_summary():
+            if tools_used:
+                self.bot.logger.info(
+                    "glm turn used tools: %s", ", ".join(tools_used))
 
         def accumulate(response: dict):
             usage = response.get("usage") or {}
@@ -2041,6 +2050,7 @@ RULES:
             message = data["choices"][0].get("message") or {}
             tool_calls = message.get("tool_calls")
             if not tool_calls:
+                log_tools_summary()
                 return data, usage_totals
 
             if rounds >= max_rounds:
@@ -2062,6 +2072,7 @@ RULES:
                     debug_parts.append(f"tools=budget_exhausted({rounds})")
                 final = await self.glm_provider.chat(payload)
                 accumulate(final)
+                log_tools_summary()
                 return final, usage_totals
 
             rounds += 1
@@ -2072,6 +2083,8 @@ RULES:
                 "tool_calls": tool_calls,
             })
             for tool_call in tool_calls:
+                tools_used.append(
+                    (tool_call.get("function") or {}).get("name") or "?")
                 content = await self._glm_tool_result(
                     ctx, tool_call, settings, debug_parts, show_debug,
                     turn_state, payload)
