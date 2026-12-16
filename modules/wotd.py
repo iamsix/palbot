@@ -87,7 +87,7 @@ class WotdPrompt(discord.ui.Modal):
 
         if len(word) < 3:
             self.wotd.bot.logger.info(
-                f"Short WOTD: {word}. OG: {self.new_wotd} Fullword: {self.fullword}")
+                f"Short WOTD (len={len(word)}). OG: {self.new_wotd} Fullword: {self.fullword}")
             out = (f"**{word}** only has {len(word)} characters after removing "
                    "disallowed characters. It's too short to set. "
                    "You can click the button again to set a different one.")
@@ -106,8 +106,7 @@ class WotdPrompt(discord.ui.Modal):
         if count < WCLIMIT:
             self.wotd.wotd_count = None
             self.wotd.bot.logger.info(
-                f"Bad WOTD: {word} count: {count} Fullword: {self.fullword}")
-            print(f"Bad WOTD is: {word} with {count}")
+                f"Bad WOTD (len={len(word)}) count: {count} Fullword: {self.fullword}")
             match count:
                 case 0:
                     usage = "Has **never** been used,"
@@ -154,7 +153,8 @@ class WotdButton(discord.ui.View):
             self.wotd.revealed = set()
             self.wotd.full_word_match = modal.fullword
             self.wotd.fwr = re.compile(f"\\b{word}\\b", flags=re.IGNORECASE)
-            self.wotd.bot.logger.info(f"New WOTD is: {word} - Fullword is: {modal.fullword}")
+            self.wotd.bot.logger.info(
+                f"New WOTD set - Fullword is: {modal.fullword}")
             self.wotd.wotd = word
             self.wotd.timestamp = datetime.now(timezone.utc)
             hinttime = 24*60*60 // len(self.wotd.wotd)
