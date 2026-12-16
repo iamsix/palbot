@@ -16,7 +16,7 @@ from discord.ext import commands
 from modules.ai_cache import (AICache, SETTINGS_SPEC, SETTINGS_HELP,
                               GLOBAL_SETTINGS, SECRET_SETTINGS)
 from modules.copilot import (_GLM_TOOLS, _glm_disabled_tools,
-                             render_acl_rules, resolve_ai_member)
+                             render_acl_rules)
 
 BOT_ADMIN_ROLE = "Bot Admin"
 _RESET_WORDS = ("none", "reset", "clear", "default")
@@ -412,54 +412,52 @@ async def _acl_card_text(panel, guild, include_list=False):
 
 
 class _AclUserModal(discord.ui.Modal):
-    """Add an AI access rule (user + allow/deny) or remove one by order."""
+    """Add an AI access rule (pick a user + allow/deny) or remove one by order."""
 
     def __init__(self, panel, action):
         self.panel = panel
         self.action = action
         if action == "add":
             super().__init__(title="AI access: add rule")
-            self.add_item(discord.ui.TextInput(
-                label="User — name, mention, ID, or 'wildcard'",
-                placeholder="e.g. @someone, a name, or wildcard",
-                required=True, max_length=64))
-            self.add_item(discord.ui.TextInput(
+            # UserSelect is a native Discord user picker, so the admin points
+            # at a real member by search/mention rather than typing an exact
+            # nickname. The snowflake is what gets stored, so a later name
+            # change never orphans the rule. Wildcard rules stay on the
+            # !clai-acl command, which has no picker to offer.
+            self.user_select = discord.ui.UserSelect(
+                placeholder="Pick a user…", required=True)
+            self.action_input = discord.ui.TextInput(
                 label="Action — allow or deny",
-                placeholder="allow", required=True, max_length=5))
+                placeholder="allow", required=True, max_length=5)
+            self.add_item(self.user_select)
+            self.add_item(self.action_input)
         else:
             super().__init__(title="AI access: remove rule")
-            self.add_item(discord.ui.TextInput(
+            self.order_input = discord.ui.TextInput(
                 label="Rule order (see the list)",
-                placeholder="e.g. 1", required=True, max_length=8))
+                placeholder="e.g. 1", required=True, max_length=8)
+            self.add_item(self.order_input)
 
     async def on_submit(self, interaction: discord.Interaction):
         if self.action == "add":
-            target = (self.children[0].value or "").strip()
-            act = (self.children[1].value or "").strip().lower()
+            act = (self.action_input.value or "").strip().lower()
             if act not in ("allow", "deny"):
                 await interaction.response.send_message(
                     "❌ Action must be `allow` or `deny`.", ephemeral=True)
                 return
-            if target.lower() in ("wildcard", "*", "everyone", "@everyone"):
-                order = await self.panel.cache.acl_add_rule(
-                    self.panel.guild_id, [0], act, interaction.user.id)
-                await interaction.response.send_message(
-                    f"✅ Added rule #{order}: **everyone** → {act}.", ephemeral=True)
-                return
-            member = await resolve_ai_member(interaction.guild, target)
-            if member is None:
-                await interaction.response.send_message(
-                    "❌ Couldn't resolve that user — use a mention, ID, or an "
-                    "unambiguous name.", ephemeral=True)
-                return
+            # The UserSelect resolves to a Member in the live flow; the raw id
+            # string is the fallback if Discord sends no resolved data.
+            selected = self.user_select.values[0]
+            uid = getattr(selected, "id", None) or int(selected)
             order = await self.panel.cache.acl_add_rule(
-                self.panel.guild_id, [member.id], act, interaction.user.id)
+                self.panel.guild_id, [uid], act, interaction.user.id)
+            member = interaction.guild.get_member(uid)
+            name = member.display_name if member else f"Unknown ({uid})"
             await interaction.response.send_message(
-                f"✅ Added rule #{order}: **{member.display_name}** → {act}.",
-                ephemeral=True)
+                f"✅ Added rule #{order}: **{name}** → {act}.", ephemeral=True)
         else:
             try:
-                order = int((self.children[0].value or "").strip())
+                order = int((self.order_input.value or "").strip())
             except ValueError:
                 await interaction.response.send_message(
                     "❌ Rule order must be a number.", ephemeral=True)
