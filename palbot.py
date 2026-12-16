@@ -8,7 +8,7 @@ import config.config as config
 from pathlib import Path
 
 import datetime
-import sys, traceback
+import sys
 import logging
 import aiosqlite
 
@@ -78,14 +78,13 @@ class PalBot(commands.Bot):
                 max_field_size=8190 * 2,
                 )
         except Exception as e:
-            print(e)
+            self.logger.exception("Failed to set up the aiohttp session")
         for module in Path(self.moddir).glob('*.py'):
             try:
                 await self.load_extension("{}.{}".format(self.moddir,module.stem))
             except Exception as e:
                 self.note_module_failure(module.stem, e)
-                print(f'Failed to load cog {module}', file=sys.stderr)
-                traceback.print_exception(type(e), e, e.__traceback__, file=sys.stderr)
+                self.logger.exception(f"Failed to load cog {module}")
         if 'Chat' in self.cogs:
             self.cc_conn = await aiosqlite.connect("data/customcommands.sqlite")
 
@@ -100,7 +99,7 @@ class PalBot(commands.Bot):
                 result = await c.fetchone()
                 if result:
                     return
-            self.logger.info(error)
+            self.logger.info(error, exc_info=error)
 
         if hasattr(ctx.command, 'on_error'):
             return
@@ -109,8 +108,9 @@ class PalBot(commands.Bot):
             if commands.Cog._get_overridden_method(cog.cog_command_error) is not None:
                 return
 
-        print('Ignoring exception in command {}:'.format(ctx.command), file=sys.stderr)
-        traceback.print_exception(type(error), error, error.__traceback__, file=sys.stderr)
+        self.logger.error(
+            "Ignoring exception in command {}:".format(ctx.command),
+            exc_info=error)
 
 
     async def on_ready(self):
