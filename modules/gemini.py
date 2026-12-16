@@ -76,6 +76,31 @@ SAFETY = [
    #  },
 ]
 
+
+def _gemini_reply_parts(response):
+    """Split a Gemini generate_content response into (warning, body).
+
+    Gemini can return candidates=None (a blocked or refused prompt) or
+    empty text. The old sai() code indexed candidates[0] and sent
+    response.text unguarded, so those cases crashed with NoneType errors
+    or fired Discord's "cannot send an empty message" 400. This returns
+    (None, None) when there is no usable content — so the caller can send
+    a graceful fallback — a finish-reason WARNING string when the model
+    stopped for a non-STOP reason, and the truncated reply body when
+    there is text.
+    """
+    candidates = getattr(response, "candidates", None)
+    if not candidates:
+        return None, None
+    candidate = candidates[0]
+    finish = getattr(candidate, "finish_reason", None)
+    warn = (None if finish == "STOP"
+            else f"⚠️ Model finished with reason: {finish}")
+    text = (getattr(response, "text", None) or "").strip()
+    body = text[:1980] if text else None
+    return warn, body
+
+
 class Gemini(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -345,12 +370,16 @@ class Gemini(commands.Cog):
                         ),
                     )
 
-                    candidate = response.candidates[0]
-                    if candidate.finish_reason != "STOP":
+                    warn, body = _gemini_reply_parts(response)
+                    if warn:
+                        await ctx.send(warn)
+                    if body:
+                        await ctx.send(body)
+                    elif not warn:
                         await ctx.send(
-                            f"Warning: Model finished with reason: {candidate.finish_reason}"
+                            "⚠️ Gemini didn't return a response for "
+                            "that prompt (it may have been blocked or refused)."
                         )
-                    await ctx.send(response.text[:1980])
                     succeeded = True
                 except Exception as e:
                     error_msg = str(e)
