@@ -135,6 +135,9 @@ class Internets(commands.Cog):
         results = await self.bot.utils.google_for_urls(self.bot, 
                                                         searchterm, 
                                                         return_full_data=True)
+        if not results:
+            await ctx.send("No results found for that search.")
+            return
 
         description = results[0]['snippet'].replace('\n', '')
         description += f' [ <{results[0]["link"]}> ]'
