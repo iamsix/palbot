@@ -78,7 +78,7 @@ class PalBot(commands.Bot):
                 max_field_size=8190 * 2,
                 )
         except Exception as e:
-            print(e)
+            self.logger.exception("Failed to set up the aiohttp session")
         for module in Path(self.moddir).glob('*.py'):
             try:
                 await self.load_extension("{}.{}".format(self.moddir,module.stem))
@@ -99,7 +99,7 @@ class PalBot(commands.Bot):
                 result = await c.fetchone()
                 if result:
                     return
-            self.logger.info(error)
+            self.logger.info(error, exc_info=error)
 
         if hasattr(ctx.command, 'on_error'):
             return

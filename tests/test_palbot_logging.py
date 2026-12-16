@@ -73,6 +73,35 @@ class PalbotLoggingTests(unittest.IsolatedAsyncioTestCase):
         # The failure is still recorded for !health, separate from the log.
         self.assertIn("badmod", bot.module_errors)
 
+    async def test_session_setup_failure_logs_through_logger(self):
+        # The aiohttp session/connector setup failure must go through the
+        # logger (debug.log) rather than a bare print(e) to stdout.
+        bot = self._bot()
+        bot.moddir = "modules"
+        bot.module_errors = {}
+        bot._BotBase__cogs = {}
+        with patch.object(self.palbot, "ClientSession",
+                          side_effect=RuntimeError("no session")), \
+                patch("pathlib.Path.glob", return_value=[]):
+            await self.palbot.PalBot.setup_hook(bot)
+        bot.logger.exception.assert_called_once()
+        self.assertIn("aiohttp session", bot.logger.exception.call_args.args[0])
+
+    async def test_command_not_found_logs_with_traceback(self):
+        # A CommandNotFound that isn't a custom command must be logged with
+        # its traceback (exc_info), not just str(error).
+        bot = self._bot()
+        cursor = SimpleNamespace(fetchone=AsyncMock(return_value=None))
+        cm = AsyncMock()
+        cm.__aenter__ = AsyncMock(return_value=cursor)
+        cm.__aexit__ = AsyncMock(return_value=False)
+        bot.cc_conn = SimpleNamespace(execute=Mock(return_value=cm))
+        ctx = SimpleNamespace(invoked_with="nope", command=None, cog=None)
+        error = self.palbot.commands.CommandNotFound("nope")
+        await self.palbot.PalBot.on_command_error(bot, ctx, error)
+        bot.logger.info.assert_called_once()
+        self.assertIs(bot.logger.info.call_args.kwargs.get("exc_info"), error)
+
 
 if __name__ == "__main__":
     unittest.main()
