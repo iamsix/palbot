@@ -319,7 +319,7 @@ class AclPanelTests(unittest.IsolatedAsyncioTestCase):
     async def test_add_and_remove_roundtrip(self):
         panel = await self._panel()
         add = _AclUserModal(panel, "add")
-        add.children[0]._value = f"<@{self.member.id}>"
+        add.children[0]._values = [str(self.member.id)]  # UserSelect
         add.children[1]._value = "allow"
         interaction = self._interaction()
         await add.on_submit(interaction)
@@ -333,12 +333,13 @@ class AclPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Removed", interaction.response.send_message.await_args.args[0])
         self.assertEqual(await self.cache.acl_list_rules(1), [])
 
-    async def test_add_by_name_resolves_member(self):
-        # The whole point of the rework: a plain name (not a mention or ID)
-        # resolves to a member and becomes a rule.
+    async def test_add_via_user_select_resolves_member(self):
+        # The UserSelect resolves to a Member in the live flow; the modal pulls
+        # the id off it and stores the rule, so a later name change can't
+        # orphan it. The stored value is the snowflake, not a name string.
         panel = await self._panel()
         modal = _AclUserModal(panel, "add")
-        modal.children[0]._value = "Kpampus"
+        modal.children[0]._values = [self.member]  # a resolved Member, not a string
         modal.children[1]._value = "deny"
         interaction = self._interaction()
         await modal.on_submit(interaction)
@@ -348,11 +349,13 @@ class AclPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(self.member.id, rules[0]["user_ids"])
         self.assertEqual(rules[0]["action"], "deny")
 
-    async def test_unparseable_user_rejected(self):
+    async def test_bad_action_rejected(self):
+        # The action text input must be allow/deny; anything else is rejected
+        # before the rule is written.
         panel = await self._panel()
         modal = _AclUserModal(panel, "add")
-        modal.children[0]._value = "nobody at all"
-        modal.children[1]._value = "allow"
+        modal.children[0]._values = [str(self.member.id)]
+        modal.children[1]._value = "maybe"
         interaction = self._interaction()
         await modal.on_submit(interaction)
         self.assertIn("❌", interaction.response.send_message.await_args.args[0])
