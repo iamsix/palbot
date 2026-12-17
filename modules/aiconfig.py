@@ -362,6 +362,27 @@ class _ScopeButton(discord.ui.Button):
         await interaction.response.edit_message(view=self.panel)
 
 
+class _MySettingsButton(discord.ui.Button):
+    """Switches a Bot Admin's panel to their OWN per-user settings view, so an
+    admin can see and test exactly what a regular user gets (issue #295). The
+    personal panel then carries a button back to this admin view."""
+
+    def __init__(self, panel):
+        super().__init__(label="My settings",
+                         style=discord.ButtonStyle.secondary,
+                         custom_id="aiconfig_my_settings")
+        self.panel = panel
+
+    async def callback(self, interaction: discord.Interaction):
+        effective = await self.panel.cache.get_effective_settings(
+            self.panel.guild_id, self.panel.channel_id, interaction.user.id)
+        user_panel = _UserPanelView(
+            self.panel.cache, self.panel.guild_id, self.panel.channel_id,
+            interaction.user.id, effective, is_admin=True)
+        user_panel.message = self.panel.message
+        await interaction.response.edit_message(view=user_panel)
+
+
 class _ToggleButton(discord.ui.Button):
     """Instant on/off flip for one panel toggle. The label states what it
     is; the state is encoded once — by colour: green = on, grey = off."""
@@ -666,6 +687,7 @@ class _PanelView(discord.ui.LayoutView):
         controls = discord.ui.ActionRow(_ScopeButton(self))
         for key, pretty in _TOGGLES:
             controls.add_item(_ToggleButton(self, key, pretty))
+        controls.add_item(_MySettingsButton(self))
         identity = discord.ui.Container(
             discord.ui.TextDisplay(f"AI settings — <#{self.channel_id}>"),
             discord.ui.TextDisplay(
@@ -763,19 +785,43 @@ class _UserResetButton(discord.ui.Button):
         await interaction.response.edit_message(view=self.panel)
 
 
+class _BackToAdminButton(discord.ui.Button):
+    """Returns a Bot Admin from their personal settings view to the admin
+    panel. Only shown when the personal panel is opened by an admin (via the
+    admin panel's "My settings" button)."""
+
+    def __init__(self, panel):
+        super().__init__(label="Admin settings",
+                         style=discord.ButtonStyle.primary,
+                         custom_id="aiconfig_user_back")
+        self.panel = panel
+
+    async def callback(self, interaction: discord.Interaction):
+        settings = await self.panel.cache.get_all_settings(
+            self.panel.guild_id, self.panel.channel_id)
+        admin_panel = _PanelView(
+            self.panel.cache, self.panel.guild_id, self.panel.channel_id,
+            settings)
+        await admin_panel.refresh_acl_button()
+        admin_panel.message = self.panel.message
+        await interaction.response.edit_message(view=admin_panel)
+
+
 class _UserPanelView(discord.ui.LayoutView):
     """The non-admin /aiconfig panel: two personal toggles plus a reset.
 
     Every write goes through set_user_setting / clear_user_setting, so nothing
     here ever mutates the shared channel or server settings (issue #295)."""
 
-    def __init__(self, cache, guild_id, channel_id, user_id, effective):
+    def __init__(self, cache, guild_id, channel_id, user_id, effective,
+                 is_admin=False):
         super().__init__(timeout=600)
         self.cache = cache
         self.guild_id = guild_id
         self.channel_id = channel_id
         self.user_id = user_id
         self.effective = effective
+        self.is_admin = is_admin
         self.message = None
         self.toggles = []
         self._build()
@@ -787,6 +833,9 @@ class _UserPanelView(discord.ui.LayoutView):
             self.toggles.append(toggle)
             controls.add_item(toggle)
         controls.add_item(_UserResetButton(self))
+        if self.is_admin:
+            # An admin opened this from the admin panel; offer the way back.
+            controls.add_item(_BackToAdminButton(self))
         container = discord.ui.Container(
             discord.ui.TextDisplay("Your AI settings (all channels)"),
             discord.ui.TextDisplay(
