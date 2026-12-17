@@ -112,13 +112,14 @@ class PalBot(commands.Bot):
             "Ignoring exception in command {}:".format(ctx.command),
             exc_info=error)
         # Event-driven error triage (#292): fire-and-forget so the command
-        # error path never blocks on the LLM triage call.
-        import asyncio as _asyncio
+        # error path never blocks on the LLM triage call. spawn() holds the
+        # task reference so asyncio can't GC it mid-flight. CommandNotFound
+        # is a benign miss, not a crash, so it isn't triaged.
         import traceback as _traceback
         from modules import error_triage as _error_triage
-        _asyncio.create_task(
-            _error_triage.handle_error(
-                self, "".join(_traceback.format_exception(error))))
+        if not isinstance(error, commands.CommandNotFound):
+            _error_triage.spawn(
+                self, "".join(_traceback.format_exception(error)))
 
 
     async def on_ready(self):

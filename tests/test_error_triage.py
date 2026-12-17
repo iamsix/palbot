@@ -65,3 +65,21 @@ class ErrorTriageTests(unittest.IsolatedAsyncioTestCase):
         res = await error_triage.handle_error(object(), ERR)
         self.assertEqual(res, "duplicate")
         self.assertEqual(len(self.sent), 0)
+
+    async def test_missing_channel_does_not_persist(self):
+        error_triage._llm_triage = AsyncMock(return_value="review")
+        error_triage._find_channel = lambda bot, name: None
+        res = await error_triage.handle_error(object(), ERR)
+        self.assertEqual(res, "no-channel")
+        self.assertEqual(error_triage._load_seen(), set())
+
+    async def test_send_failure_does_not_persist(self):
+        error_triage._llm_triage = AsyncMock(return_value="review")
+        self.channel.send.side_effect = RuntimeError("forbidden")
+        res = await error_triage.handle_error(object(), ERR)
+        self.assertEqual(res, "error")
+        self.assertEqual(error_triage._load_seen(), set())
+
+    def test_oversized_message_fits_discard_limit(self):
+        msg = error_triage._message("review", "sig", "x" * 5000)
+        self.assertLessEqual(len(msg), 2000)
