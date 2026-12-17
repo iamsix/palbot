@@ -12,7 +12,7 @@ import asyncio
 import json
 import os
 
-from modules.github_issues import bug_signature
+from modules.github_issues import _code_fence, bug_signature
 
 REVIEW_CHANNEL = "ai-dalle-spam"
 _SEEN_PATH = os.path.join("logfiles", "seen_error_signatures.json")
@@ -91,8 +91,9 @@ async def _llm_triage(bot, error_text):
 
 def _message(body, sig, error_text):
     """Fit the review post inside Discord's 2000-char limit."""
-    head = f"**{body}**\n`{sig}`\n```\n"
-    tail = "\n```"
+    fence = _code_fence(error_text)
+    head = f"**{body}**\n`{sig}`\n{fence}\n"
+    tail = "\n" + fence
     budget = max(0, _DISCARD_LIMIT - len(head) - len(tail))
     return head + error_text[:1500][:budget] + tail
 
