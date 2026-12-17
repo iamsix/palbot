@@ -65,6 +65,15 @@ CREATE TABLE IF NOT EXISTS ai_acl_config (
     guild_id INTEGER PRIMARY KEY,
     enforced INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS ai_user_settings (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (guild_id, user_id, key)
+);
 """
 
 # Default $/M-token pricing for local GLM models (!glm/!sglm): electricity
@@ -127,6 +136,12 @@ SECRET_SETTINGS = {"brave_api_key", "glm_api_key", "github_token"}
 
 # Settings with a fixed set of allowed values; validated and normalized (strip/lower) on store
 ENUM_SETTINGS = {"glm_thinking_backend": ("off", "strata")}
+
+# Settings a user may override for themselves on top of the guild/channel
+# setting (issue #295: per-user light customization, e.g. opting out of
+# rolled-up channel history). Deliberately small — these are the knobs a
+# single user can meaningfully flip for their own AI commands.
+USER_OVERRIDABLE_SETTINGS = {"context"}
 
 SETTINGS_HELP = {
     "enabled":            "Enable/disable !clai and !sclai in this channel (on/off)",
@@ -401,27 +416,9 @@ class AICache:
         default_val, min_val, max_val = SETTINGS_SPEC[key]
 
         # Validate
-        if min_val is not None and max_val is not None:
-            # Numeric setting (float bounds mark a float setting, e.g. glm_price_*)
-            if _is_float_setting((default_val, min_val, max_val)):
-                try:
-                    value = float(value)
-                except (ValueError, TypeError):
-                    return False, f"`{key}` must be a number."
-            else:
-                try:
-                    value = int(value)
-                except (ValueError, TypeError):
-                    return False, f"`{key}` must be an integer."
-            if value < min_val or value > max_val:
-                return False, f"`{key}` must be between {min_val} and {max_val}."
-        else:
-            # String setting; enum settings are validated and normalized
-            value = str(value)
-            if key in ENUM_SETTINGS:
-                value = value.strip().lower()
-                if value not in ENUM_SETTINGS[key]:
-                    return False, f"`{key}` must be one of: {', '.join(ENUM_SETTINGS[key])}."
+        ok, err, value = self._validate_setting_value(key, value)
+        if not ok:
+            return False, err
 
         db = await self.get_db()
         # DELETE + INSERT instead of INSERT OR REPLACE because
@@ -446,12 +443,99 @@ class AICache:
         await db.commit()
         return True, None
 
+    def _validate_setting_value(self, key: str, value):
+        """Validate and normalize a setting value against SETTINGS_SPEC.
+
+        Returns (ok, error_msg, normalized_value). Shared by set_setting and
+        set_user_setting so both tiers validate identically.
+        """
+        default_val, min_val, max_val = SETTINGS_SPEC[key]
+        if min_val is not None and max_val is not None:
+            # Numeric setting (float bounds mark a float setting, e.g. glm_price_*)
+            if _is_float_setting((default_val, min_val, max_val)):
+                try:
+                    value = float(value)
+                except (ValueError, TypeError):
+                    return False, f"`{key}` must be a number.", value
+            else:
+                try:
+                    value = int(value)
+                except (ValueError, TypeError):
+                    return False, f"`{key}` must be an integer.", value
+            if value < min_val or value > max_val:
+                return False, f"`{key}` must be between {min_val} and {max_val}.", value
+        else:
+            # String setting; enum settings are validated and normalized
+            value = str(value)
+            if key in ENUM_SETTINGS:
+                value = value.strip().lower()
+                if value not in ENUM_SETTINGS[key]:
+                    return False, f"`{key}` must be one of: {', '.join(ENUM_SETTINGS[key])}.", value
+        return True, None, value
+
     async def get_all_settings(self, guild_id: int, channel_id: int | None = None):
         """Return dict of all effective settings for a channel."""
         result = {}
         for key in SETTINGS_SPEC:
             result[key] = await self.get_setting(guild_id, channel_id, key)
         return result
+
+    # ── Per-user settings overrides ─────────────────────────────
+
+    async def get_user_setting(self, guild_id: int, user_id: int, key: str):
+        """Get a user's personal override for a setting. None if unset."""
+        if key not in SETTINGS_SPEC:
+            return None
+        db = await self.get_db()
+        cursor = await db.execute(
+            "SELECT value FROM ai_user_settings WHERE guild_id = ? AND user_id = ? AND key = ?",
+            [guild_id, user_id, key])
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return self._cast_setting(key, row["value"])
+
+    async def set_user_setting(self, guild_id: int, user_id: int, key: str, value):
+        """Store a user's personal override. Returns (success, error_msg)."""
+        if key not in SETTINGS_SPEC:
+            return False, (f"Unknown setting `{key}`. User-overridable: "
+                           f"{', '.join(sorted(USER_OVERRIDABLE_SETTINGS))}")
+        if key not in USER_OVERRIDABLE_SETTINGS:
+            return False, f"`{key}` is not user-overridable."
+        ok, err, value = self._validate_setting_value(key, value)
+        if not ok:
+            return False, err
+        db = await self.get_db()
+        # PK (guild_id, user_id, key) has no NULLs, so INSERT OR REPLACE is safe
+        # here (unlike the settings table's NULL channel_id).
+        await db.execute(
+            """INSERT OR REPLACE INTO ai_user_settings
+               (guild_id, user_id, key, value, updated_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            [guild_id, user_id, key, str(value), time.time()])
+        await db.commit()
+        return True, None
+
+    async def clear_user_setting(self, guild_id: int, user_id: int, key: str):
+        """Remove a user's personal override so they follow the channel setting."""
+        db = await self.get_db()
+        await db.execute(
+            "DELETE FROM ai_user_settings WHERE guild_id = ? AND user_id = ? AND key = ?",
+            [guild_id, user_id, key])
+        await db.commit()
+
+    async def get_effective_settings(self, guild_id: int, channel_id: int | None, user_id: int):
+        """Channel settings with the user's personal overrides layered on top.
+
+        Only keys in USER_OVERRIDABLE_SETTINGS can differ from
+        get_all_settings; everything else is identical.
+        """
+        settings = await self.get_all_settings(guild_id, channel_id)
+        for key in USER_OVERRIDABLE_SETTINGS:
+            override = await self.get_user_setting(guild_id, user_id, key)
+            if override is not None:
+                settings[key] = override
+        return settings
 
     def _cast_setting(self, key: str, raw: str):
         """Cast a raw setting value to the correct type."""
