@@ -1031,6 +1031,57 @@ class Copilot(commands.Cog):
         toggle = await self.ai_cache.get_setting(ctx.guild.id, ctx.channel.id, toggle_key)
         return str(toggle).lower() not in ("off", "false", "no", "0")
 
+    @commands.command(name="mycontext")
+    @commands.guild_only()
+    async def mycontext(self, ctx, *, action: str = None):
+        """Set your personal chat-history context preference for AI commands.
+
+        Per-user, server-wide override of the channel `context` setting
+        (issue #295): let a user run the AI commands context-free (one-shot,
+        grounded) without asking an admin to flip the channel toggle.
+        """
+        # ACL-only gate: the override only takes effect inside the already
+        # gated AI commands (clai checks `enabled`, glm checks `glm_enabled`),
+        # so requiring one specific channel toggle here would lock users out
+        # of setting their preference in GLM-only channels.
+        if not await _check_bot_admin(ctx):
+            if not await self.ai_cache.acl_check(ctx.guild.id, ctx.author.id):
+                await ctx.reply("🔒 You don't have access to AI commands. Ask a Bot Admin to run "
+                                "`!clai-acl add <your-mention> allow`.")
+                return
+        parts = (action or "").split()
+        action = parts[0].lower() if parts else ""
+        if action in ("on", "off"):
+            ok, err = await self.ai_cache.set_user_setting(
+                ctx.guild.id, ctx.author.id, "context", action)
+            if not ok:
+                await ctx.reply(f"❌ {err}")
+                return
+            word = "include" if action == "on" else "skip"
+            await ctx.reply(f"✅ Your AI commands will {word} channel history context "
+                            f"everywhere in this server. Use `!mycontext reset` to follow "
+                            f"the channel setting.")
+            return
+        if action in ("reset", "default", "clear"):
+            await self.ai_cache.clear_user_setting(ctx.guild.id, ctx.author.id, "context")
+            await ctx.reply("✅ Reset — your AI commands follow the channel's context setting.")
+            return
+        if action:
+            await ctx.reply("❌ Unrecognized action. Use `!mycontext on`, `!mycontext off`, "
+                            "or `!mycontext reset`.")
+            return
+        # No action: show current state
+        override = await self.ai_cache.get_user_setting(ctx.guild.id, ctx.author.id, "context")
+        channel_val = await self.ai_cache.get_setting(ctx.guild.id, ctx.channel.id, "context")
+        if override is None:
+            await ctx.reply(f"No personal override — following the channel setting: `{channel_val}`. "
+                            f"Use `!mycontext on` or `!mycontext off` to set your own "
+                            f"(applies across this server).")
+        else:
+            await ctx.reply(f"Your override: `{override}` (applies across this server; "
+                            f"channel setting is `{channel_val}`). Use `!mycontext reset` to "
+                            f"follow the channel setting.")
+
     @commands.command()
     async def clai(self, ctx, *, ask: str):
         """Ask Claude Opus 4.5 via GitHub Copilot API (with compacted channel + user context)"""
@@ -1040,8 +1091,8 @@ class Copilot(commands.Cog):
         async with ctx.channel.typing():
             ask = self.context_gatherer.resolve_mentions(ctx, ask)
 
-            # Get settings for this channel
-            settings = await self.ai_cache.get_all_settings(ctx.guild.id, ctx.channel.id)
+            # Get settings for this channel, with the user's personal overrides
+            settings = await self.ai_cache.get_effective_settings(ctx.guild.id, ctx.channel.id, ctx.author.id)
             answer_model = settings["answer_model"]
             show_debug = await self._should_debug(ctx, settings)
             debug_parts = []
@@ -1281,8 +1332,8 @@ class Copilot(commands.Cog):
             original_ask = ask
             ask = self.context_gatherer.resolve_mentions(ctx, ask)
 
-            # Get settings for this channel
-            settings = await self.ai_cache.get_all_settings(ctx.guild.id, ctx.channel.id)
+            # Get settings for this channel, with the user's personal overrides
+            settings = await self.ai_cache.get_effective_settings(ctx.guild.id, ctx.channel.id, ctx.author.id)
             answer_model = settings["answer_model"]
             search_max_tokens = settings["search_max_tokens"]
             max_output = settings.get("max_output_tokens", 500)
@@ -2170,7 +2221,7 @@ RULES:
                 self.glm_provider.api_key = api_key
 
                 # Build full context using ContextGatherer
-                settings = await self.ai_cache.get_all_settings(ctx.guild.id, ctx.channel.id)
+                settings = await self.ai_cache.get_effective_settings(ctx.guild.id, ctx.channel.id, ctx.author.id)
                 show_debug = await self._should_debug(ctx, settings)
                 debug_parts = []
                 t0 = time.monotonic()
@@ -2303,7 +2354,7 @@ RULES:
                 ask = self.context_gatherer.resolve_mentions(ctx, ask)
 
                 # Get GLM settings
-                settings = await self.ai_cache.get_all_settings(ctx.guild.id, ctx.channel.id)
+                settings = await self.ai_cache.get_effective_settings(ctx.guild.id, ctx.channel.id, ctx.author.id)
                 base_url = settings.get("glm_base_url", "https://llm.00id.net/v1")
                 api_key = await self.ai_cache.get_setting(ctx.guild.id, None, "glm_api_key") or await self.ai_cache.get_setting(ctx.guild.id, ctx.channel.id, "glm_api_key")
                 model = settings.get("glm_model", "GLM-4.7-Flash-Q5_K_M.gguf")

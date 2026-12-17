@@ -66,6 +66,7 @@ class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
         self.cog.ai_cache = SimpleNamespace(
             get_setting=AsyncMock(side_effect=self.get_setting),
             get_all_settings=AsyncMock(return_value=self.settings),
+            get_effective_settings=AsyncMock(return_value=self.settings),
             get_user_prompt=AsyncMock(return_value=""),
             log_usage=AsyncMock(),
             acl_check=AsyncMock(return_value=False),
@@ -270,6 +271,66 @@ class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
             side_effect=Exception("API error 503: service unavailable"))
         await self.run_glm()
         self.assertIn("GLM command failed", self.ctx.send.call_args.args[0])
+
+    async def test_glm_loads_settings_with_calling_user_id(self):
+        # The per-user override must be scoped to the ACTING user, not a
+        # hardcoded or channel-level id. ctx is guild=1, channel=2, author=3.
+        await self.run_glm()
+        self.cog.ai_cache.get_effective_settings.assert_awaited_with(1, 2, 3)
+
+
+class MycontextCommandTests(unittest.IsolatedAsyncioTestCase):
+    """!mycontext: per-user context override command (issue #295)."""
+
+    def setUp(self):
+        self.cog = Copilot.__new__(Copilot)
+        self.cog.ai_cache = SimpleNamespace(
+            acl_check=AsyncMock(return_value=True),
+            set_user_setting=AsyncMock(return_value=(True, None)),
+            clear_user_setting=AsyncMock(),
+            get_user_setting=AsyncMock(return_value=None),
+            get_setting=AsyncMock(return_value="on"),
+        )
+        self.ctx = SimpleNamespace(
+            guild=SimpleNamespace(id=1),
+            author=SimpleNamespace(id=42, roles=[], display_name="Gong"),
+            channel=SimpleNamespace(id=2),
+            reply=AsyncMock(),
+            bot=SimpleNamespace(is_owner=AsyncMock(return_value=False)),
+        )
+
+    async def test_off_sets_override_for_calling_user(self):
+        await Copilot.mycontext.callback(self.cog, self.ctx, action="off")
+        self.cog.ai_cache.set_user_setting.assert_awaited_once_with(1, 42, "context", "off")
+        self.cog.ai_cache.clear_user_setting.assert_not_awaited()
+
+    async def test_reset_clears_override(self):
+        await Copilot.mycontext.callback(self.cog, self.ctx, action="reset")
+        self.cog.ai_cache.clear_user_setting.assert_awaited_once_with(1, 42, "context")
+        self.cog.ai_cache.set_user_setting.assert_not_awaited()
+
+    async def test_extra_words_take_first_token(self):
+        # `!mycontext off now` must not raise TooManyArguments; it sets "off".
+        await Copilot.mycontext.callback(self.cog, self.ctx, action="off now")
+        self.cog.ai_cache.set_user_setting.assert_awaited_once_with(1, 42, "context", "off")
+
+    async def test_unknown_action_gets_explicit_error(self):
+        await Copilot.mycontext.callback(self.cog, self.ctx, action="banana")
+        self.cog.ai_cache.set_user_setting.assert_not_awaited()
+        self.cog.ai_cache.clear_user_setting.assert_not_awaited()
+        self.assertIn("Unrecognized action", self.ctx.reply.await_args.args[0])
+
+    async def test_no_action_shows_status(self):
+        await Copilot.mycontext.callback(self.cog, self.ctx, action=None)
+        self.cog.ai_cache.get_user_setting.assert_awaited_once_with(1, 42, "context")
+        self.cog.ai_cache.set_user_setting.assert_not_awaited()
+        self.assertIn("No personal override", self.ctx.reply.await_args.args[0])
+
+    async def test_acl_denied_blocks_command(self):
+        self.cog.ai_cache.acl_check = AsyncMock(return_value=False)
+        await Copilot.mycontext.callback(self.cog, self.ctx, action="off")
+        self.cog.ai_cache.set_user_setting.assert_not_awaited()
+        self.assertIn("🔒", self.ctx.reply.await_args.args[0])
 
 
 if __name__ == "__main__":

@@ -50,6 +50,7 @@ class GLMImageTests(unittest.IsolatedAsyncioTestCase):
         self.cog.ai_cache = SimpleNamespace(
             get_setting=AsyncMock(side_effect=self.get_setting),
             get_all_settings=AsyncMock(return_value=self.settings),
+            get_effective_settings=AsyncMock(return_value=self.settings),
             get_user_prompt=AsyncMock(return_value="Use friendly language"),
             log_usage=AsyncMock(),
             acl_check=AsyncMock(return_value=False),

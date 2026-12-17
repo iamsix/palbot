@@ -223,7 +223,7 @@ class Persona(commands.Cog):
         async with ctx.channel.typing():
             ask = copilot.context_gatherer.resolve_mentions(ctx, ask)
 
-            settings = await copilot.ai_cache.get_all_settings(ctx.guild.id, ctx.channel.id)
+            settings = await copilot.ai_cache.get_effective_settings(ctx.guild.id, ctx.channel.id, ctx.author.id)
             show_debug = await copilot._should_debug(ctx, settings)
             debug_parts = []
             t0 = time.monotonic()
