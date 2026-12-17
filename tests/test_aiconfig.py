@@ -10,14 +10,14 @@ import discord
 from discord.ext import commands
 
 from modules.ai_cache import AICache, SETTINGS_SPEC
-from modules.aiconfig import (AIConfig, _AclModal, _GROUPS, _GroupModal,
-                              _HUMAN_LABELS, _PanelView, _ScopeButton,
-                              _ToggleButton, _ToolsModal, _TOGGLES,
-                              _TOOL_SUMMARIES, _UserPanelView, _UserResetButton,
-                              _UserToggleButton, _USER_TOGGLES, _clip,
-                              _field_placeholder, _fmt_current,
-                              _glm_settings_autocomplete, _settings_autocomplete,
-                              _values_table)
+from modules.aiconfig import (AIConfig, _AclModal, _BackToAdminButton, _GROUPS,
+                              _GroupModal, _HUMAN_LABELS, _MySettingsButton,
+                              _PanelView, _ScopeButton, _ToggleButton,
+                              _ToolsModal, _TOGGLES, _TOOL_SUMMARIES,
+                              _UserPanelView, _UserResetButton, _UserToggleButton,
+                              _USER_TOGGLES, _clip, _field_placeholder,
+                              _fmt_current, _glm_settings_autocomplete,
+                              _settings_autocomplete, _values_table)
 from modules.copilot import _GLM_TOOLS
 
 
@@ -183,9 +183,9 @@ class PanelViewTests(unittest.IsolatedAsyncioTestCase):
                    if isinstance(i, discord.ui.Button)]
         selects = [i for i in panel.walk_children()
                    if isinstance(i, discord.ui.Select)]
-        # 1 scope + 2 toggles + tools entry + ACL entry; the nine-ish groups
-        # live in the single settings select, not as buttons.
-        self.assertEqual(len(buttons), 5)
+        # 1 scope + 2 toggles + my-settings + tools entry + ACL entry; the
+        # nine-ish groups live in the single settings select, not as buttons.
+        self.assertEqual(len(buttons), 6)
         self.assertEqual(len(selects), 1)
         self.assertEqual(panel.scope_id, 11)
 
@@ -672,6 +672,36 @@ class UserPanelTests(unittest.IsolatedAsyncioTestCase):
         # as a per-user override.
         from modules.ai_cache import USER_OVERRIDABLE_SETTINGS
         self.assertEqual({k for k, _ in _USER_TOGGLES}, USER_OVERRIDABLE_SETTINGS)
+
+    async def test_admin_my_settings_button_opens_personal_panel(self):
+        # A Bot Admin can flip to their own per-user view to test it (#295).
+        settings = await self.cache.get_all_settings(1, 11)
+        admin_panel = _PanelView(self.cache, 1, 11, settings)
+        my_btn = next(i for i in admin_panel.walk_children()
+                      if isinstance(i, _MySettingsButton))
+        interaction = mock_interaction()
+        interaction.user = SimpleNamespace(id=42)
+        await my_btn.callback(interaction)
+        view = interaction.response.edit_message.await_args.kwargs["view"]
+        self.assertIsInstance(view, _UserPanelView)
+        self.assertTrue(view.is_admin)
+
+    async def test_admin_personal_panel_has_back_button(self):
+        effective = await self.cache.get_effective_settings(1, 11, 42)
+        panel = _UserPanelView(self.cache, 1, 11, 42, effective, is_admin=True)
+        back = next(i for i in panel.walk_children()
+                    if isinstance(i, _BackToAdminButton))
+        interaction = mock_interaction()
+        await back.callback(interaction)
+        view = interaction.response.edit_message.await_args.kwargs["view"]
+        self.assertIsInstance(view, _PanelView)
+
+    async def test_nonadmin_personal_panel_has_no_back_button(self):
+        effective = await self.cache.get_effective_settings(1, 11, 42)
+        panel = _UserPanelView(self.cache, 1, 11, 42, effective)
+        backs = [i for i in panel.walk_children()
+                 if isinstance(i, _BackToAdminButton)]
+        self.assertEqual(backs, [])
 
 
 class AiconfigRoutingTests(unittest.IsolatedAsyncioTestCase):
