@@ -265,6 +265,7 @@ class _GroupModal(discord.ui.Modal):
         self.channel_id = channel_id
         self.fields = fields
         self.panel = panel
+        self.settings = settings
         self._components = {}
         for key in fields:
             label_wrap, comp = self._field(key, settings.get(key))
@@ -321,6 +322,10 @@ class _GroupModal(discord.ui.Modal):
             if raw.lower() in _RESET_WORDS:
                 raw = str(SETTINGS_SPEC[key][0])
             ok, err = await self.cache.set_setting(self.guild_id, self.channel_id, key, raw)
+            if ok:
+                # Keep the in-memory panel settings in sync so the rebuilt
+                # panel's values-table reflects the change, not stale data.
+                self.settings[key] = raw
             lines.append(f"❌ `{key}`: {err}" if not ok
                          else _confirm_text(key, raw, self.channel_id))
         await interaction.response.send_message(
@@ -426,10 +431,11 @@ _TOOL_SUMMARIES = {
 
 
 def _clip(text: str, limit: int = 99) -> str:
-    """Truncate on a word boundary with an ellipsis, never mid-word."""
+    """Truncate on a word boundary with an ellipsis, never mid-word. The
+    returned string, ellipsis included, never exceeds `limit`."""
     if len(text) <= limit:
         return text
-    return text[:limit].rsplit(" ", 1)[0] + "…"
+    return text[:limit - 1].rsplit(" ", 1)[0] + "…"
 
 
 def _tool_names():
@@ -457,9 +463,9 @@ class _ToolsModal(discord.ui.Modal):
                                        description="Master switch for tool calling",
                                        component=enabled))
         self._enabled = enabled
-        for part in (names[:half], names[half:]):
+        for idx, part in enumerate((names[:half], names[half:])):
             group = discord.ui.CheckboxGroup(
-                custom_id="cbg::glm_tools",
+                custom_id=f"cbg::glm_tools_{idx}",
                 required=False,
                 min_values=0, max_values=len(part),
                 options=[discord.CheckboxGroupOption(
@@ -532,15 +538,20 @@ class _AclModal(discord.ui.Modal):
             text="Enforce rules",
             description="Off = everyone allowed; on = only rules apply",
             component=self.enforce))
-        if rules:
-            text = "Rules:\n" + "\n".join(_rule_line(r, guild) for r in rules)
-        else:
-            text = "Rules: none — fails open, everyone allowed"
-        self.add_item(discord.ui.TextDisplay(text[:4000]))
+        # A User Select can only pick real members, so the wildcard rule
+        # (user 0 = everyone) gets its own checkbox. The modal is capped at
+        # five components, so the rules list rides on the remove-select
+        # option descriptions rather than a separate Text Display.
+        self._wildcard = discord.ui.Checkbox(
+            custom_id="cb::acl_wildcard", default=False)
+        self.add_item(discord.ui.Label(
+            text="New rule applies to everyone",
+            description="Adds a wildcard rule; the member picker is ignored",
+            component=self._wildcard))
         self._user_select = discord.ui.UserSelect(
             custom_id="sel::acl_users",
             placeholder="Members for the new rule…",
-            min_values=1, max_values=10)
+            min_values=0, max_values=10)
         self.add_item(discord.ui.Label(
             text="Add a rule — pick members",
             description="Choose who the rule applies to",
@@ -575,8 +586,12 @@ class _AclModal(discord.ui.Modal):
         if enforced_new != self.enforce_default:
             await self.panel.cache.acl_set_enforced(self.panel.guild_id, enforced_new)
             lines.append(f"✅ Enforcement {'ON' if enforced_new else 'OFF'}")
-        users = list(self._user_select.values or [])
         action = self._action_group.value
+        if self._wildcard.value and action:
+            order = await self.panel.cache.acl_add_rule(
+                self.panel.guild_id, [0], action, interaction.user.id)
+            lines.append(f"✅ Added rule #{order}: **everyone** → {action}")
+        users = list(self._user_select.values or [])
         if users and action:
             for member in users:
                 order = await self.panel.cache.acl_add_rule(

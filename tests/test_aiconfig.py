@@ -110,6 +110,11 @@ class FormattingTests(unittest.TestCase):
         ph = _field_placeholder("glm_model", "x" * 500)
         self.assertLessEqual(len(ph), 100)
 
+    def test_clip_respects_limit(self):
+        # The ellipsis counts toward the cap; _clip must never exceed it.
+        self.assertLessEqual(len(_clip("word " * 100, 100)), 100)
+        self.assertLessEqual(len(_clip("x" * 200, 100)), 100)
+
 
 class PanelCoverageTests(unittest.TestCase):
     def test_groups_and_toggles_cover_all_settings_exactly_once(self):
@@ -271,6 +276,19 @@ class PanelViewTests(unittest.IsolatedAsyncioTestCase):
             modal._components["glm_max_thinking_tokens"].default,
             str(SETTINGS_SPEC["glm_max_thinking_tokens"][0]))
 
+    async def test_group_modal_submit_updates_panel_settings(self):
+        # Submitting a group modal must keep the in-memory panel settings in
+        # sync so the rebuilt values-table isn't stale.
+        panel = await self._panel()
+        modal = _GroupModal(self.cache, 1, 11, "GLM pricing ($/M tokens)",
+                            ("glm_price_input",), panel.settings, panel=panel)
+        modal._components["glm_price_input"]._value = "0.75"
+        interaction = mock_interaction()
+        await modal.on_submit(interaction)
+        self.assertEqual(panel.settings["glm_price_input"], "0.75")
+        self.assertEqual(await self.cache.get_setting(1, 11, "glm_price_input"),
+                         0.75)
+
     async def test_group_modal_uses_radio_group_for_enum(self):
         panel = await self._panel()
         modal = _GroupModal(self.cache, 1, 11, "GLM model & output",
@@ -309,6 +327,14 @@ class ToolsModalTests(unittest.IsolatedAsyncioTestCase):
         for g in modal._groups:
             covered.update(o.value for o in g._underlying.options)
         self.assertEqual(covered, {t["function"]["name"] for t in _GLM_TOOLS})
+
+    async def test_tools_modal_checkbox_groups_have_distinct_custom_ids(self):
+        # Both Checkbox Groups need unique custom_ids or discord.py dispatches
+        # both submits onto the first group and the second never populates.
+        panel = await self._panel()
+        modal = _ToolsModal(panel)
+        ids = [g.custom_id for g in modal._groups]
+        self.assertEqual(len(ids), len(set(ids)))
 
     async def test_tool_option_descriptions_are_clean_summaries(self):
         panel = await self._panel()
@@ -367,11 +393,10 @@ class AclModalTests(unittest.IsolatedAsyncioTestCase):
         await self.cache.acl_add_rule(1, [self.member.id], "allow", 99)
         rules = await self.cache.acl_list_rules(1)
         modal = _AclModal(panel, True, rules, self.guild)
-        # The rule list renders as a TextDisplay inside the modal (no separate
-        # "list" button — it's just visible).
-        displays = [i for i in modal.walk_children()
-                    if isinstance(i, discord.ui.TextDisplay)]
-        self.assertTrue(any("Kpampus" in d.content for d in displays))
+        # The modal is capped at five components, so the rule list rides on
+        # the remove-select option descriptions rather than a Text Display.
+        descs = [o.description for o in modal._remove_select._underlying.options]
+        self.assertTrue(any("Kpampus" in d for d in descs))
 
     async def test_acl_modal_add_rule_via_user_select_and_radio(self):
         panel = await self._panel()
@@ -386,6 +411,22 @@ class AclModalTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(self.member.id, rules[0]["user_ids"])
         self.assertEqual(rules[0]["action"], "deny")
         self.assertIn("Added", interaction.response.send_message.await_args.args[0])
+
+    async def test_acl_modal_wildcard_checkbox_adds_everyone_rule(self):
+        # A User Select can't pick @everyone, so the wildcard rule (user 0)
+        # comes from its own checkbox.
+        panel = await self._panel()
+        modal = _AclModal(panel, False, [], self.guild)
+        modal.enforce._value = False
+        modal._wildcard._value = True
+        modal._action_group._value = "allow"
+        interaction = self._interaction()
+        await modal.on_submit(interaction)
+        rules = await self.cache.acl_list_rules(1)
+        self.assertEqual(len(rules), 1)
+        self.assertTrue(rules[0]["wildcard"])
+        self.assertEqual(rules[0]["user_ids"], [])
+        self.assertEqual(rules[0]["action"], "allow")
 
     async def test_acl_modal_enforce_checkbox_flips(self):
         panel = await self._panel()
