@@ -78,9 +78,9 @@ async def _llm_triage(bot, error_text):
             client.aio.models.generate_content(
                 model="gemini-3.5-flash-lite",
                 contents=(
-                    "Triage this error in 1-3 sentences: is it still live in "
-                    "the source, and does a fix already exist?\n\n"
-                    + error_text),
+                    "Triage this error in 1-3 sentences: state whether it is "
+                    "still live in the source and whether a fix already "
+                    "exists.\n\n" + error_text),
             ),
             timeout=_LLM_TIMEOUT,
         )
@@ -92,7 +92,7 @@ async def _llm_triage(bot, error_text):
 def _message(body, sig, error_text):
     """Fit the review post inside Discord's 2000-char limit."""
     fence = _code_fence(error_text)
-    head = f"**{body}**\n`{sig}`\n{fence}\n"
+    head = f"🔍 **Error triage** — `{sig}`\n{body}\n\n{fence}\n"
     tail = "\n" + fence
     budget = max(0, _DISCARD_LIMIT - len(head) - len(tail))
     return head + error_text[:1500][:budget] + tail
