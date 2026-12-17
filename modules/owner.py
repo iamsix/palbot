@@ -92,6 +92,21 @@ class OwnerCog(commands.Cog, name="Owner Commands"):
     async def die(self, ctx):
         await ctx.send("Goodbye.")
         await self.bot.close()
+
+    @commands.command(hidden=True)
+    @commands.is_owner()
+    async def boom(self, ctx, kind: str = "runtime"):
+        """Always raises, to exercise the error-triage hook (#292).
+
+        `kind` picks the exception type so different signatures can be
+        tested: runtime (default), value, or key. Repeating the same kind
+        hits the dedup gate; a different kind is a new signature.
+        """
+        if kind.lower() == "value":
+            raise ValueError("boom: value-error triage test")
+        if kind.lower() == "key":
+            raise KeyError("boom: key-error triage test")
+        raise RuntimeError("boom: runtime-error triage test")
     
 
     @commands.command(hidden=True)
