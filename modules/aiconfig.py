@@ -723,8 +723,11 @@ class AIConfig(commands.Cog):
         view = _PanelView(self.ai_cache, interaction.guild.id,
                           interaction.channel.id, settings)
         await view.refresh_acl_button()
-        msg = await interaction.response.send_message(view=view, ephemeral=True)
-        view.message = msg
+        # response.send_message returns an InteractionCallbackResponse (no
+        # .edit), so defer and send via followup to hold a real Message we
+        # can re-render in place after a modal submit.
+        await interaction.response.defer(ephemeral=True)
+        view.message = await interaction.followup.send(view=view, ephemeral=True)
 
     async def _run_config(self, interaction: discord.Interaction, key, value,
                           title, prefix=""):
