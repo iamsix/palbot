@@ -1,11 +1,14 @@
-"""Discord-native AI settings UI.
+"""Discord-native AI settings UI (Components V2).
 
-/aiconfig opens an ephemeral control panel: scope switch, explicit
-instant-flip toggles for the on/off settings, and category buttons that
-open grouped multi-field forms — every field shows its current value
-(marked when it is the default); blank keeps it, `default` resets it.
-/claiconfig and /glmconfig are slash versions of the ! commands with
-autocomplete on the setting name. Bot Admin gated, same rule as
+/aiconfig opens an ephemeral Components V2 control panel: a monospace
+values-table showing every settings group's current state at zero clicks,
+one-tap toggle buttons for the two panel toggles (state by colour only),
+a settings-group select whose option descriptions carry live values, and
+entry buttons for the GLM tools and AI access modals. The forms are
+Label-wrapped modals: Radio Group for enums, pre-filled Text Input for
+numeric/free-form fields, Checkbox for booleans, User Select for ACL
+members. /claiconfig and /glmconfig are slash versions of the ! commands
+with autocomplete on the setting name. Bot Admin gated, same rule as
 !claiconfig.
 """
 
@@ -14,36 +17,41 @@ from discord import app_commands
 from discord.ext import commands
 
 from modules.ai_cache import (AICache, SETTINGS_SPEC, SETTINGS_HELP,
-                              GLOBAL_SETTINGS, SECRET_SETTINGS)
-from modules.copilot import (_GLM_TOOLS, _glm_disabled_tools,
-                             render_acl_rules, resolve_ai_member)
+                              GLOBAL_SETTINGS, SECRET_SETTINGS, ENUM_SETTINGS)
+from modules.copilot import _GLM_TOOLS, _glm_disabled_tools
 
 BOT_ADMIN_ROLE = "Bot Admin"
 _RESET_WORDS = ("none", "reset", "clear", "default")
 
-# Instant-flip on/off settings, shown as labeled toggle buttons.
+# One-tap toggles on the main panel. State is encoded once — by colour:
+# green = on, grey = off. No emoji, no ON/off text.
+# `enabled` (Clai commands) is intentionally NOT on the panel; set it via
+# /claiconfig. `glm_tools_enabled` lives in the tools modal,
+# `glm_show_reasoning` in the GLM agent group, `context` in the GLM
+# context group.
 _TOGGLES = (
-    ("glm_enabled", "✨ GLM commands"),
-    ("enabled", "🤖 Clai commands"),
-    ("glm_tools_enabled", "🔧 GLM tools"),
-    ("glm_show_reasoning", "🧠 Reasoning display"),
-    ("debug", "🔧 Debug line"),
-    ("context", "📜 History context"),
+    ("glm_enabled", "GLM commands"),
+    ("debug", "Debug line"),
 )
 
-# Category buttons → grouped setting forms (max 5 fields per modal).
-# Each field's placeholder shows the setting's current value.
+# Settings groups → grouped setting forms (opened by the panel's select).
+# Each group's fields become Label-wrapped modal fields, and Discord caps a
+# modal at 5 top-level components — so no group may exceed 5 fields. The GLM
+# context settings are split into a raw-window group (with the `context`
+# on/off switch) and a compaction group so both modals stay within the cap.
 _GROUPS = (
     ("💰 GLM pricing", "GLM pricing ($/M tokens)",
      ("glm_price_input", "glm_price_output", "glm_price_cache")),
     ("🧠 GLM model", "GLM model & output",
      ("glm_model", "glm_compact_model", "glm_max_output_tokens",
       "glm_max_thinking_tokens", "glm_thinking_backend")),
-    ("📚 GLM context", "GLM context & compaction",
-     ("glm_raw_hours", "glm_compact_days", "glm_raw_max_tokens",
-      "glm_compact_max_tokens", "glm_recompact_raw_tokens")),
+    ("📚 GLM context", "GLM context window",
+     ("context", "glm_raw_hours", "glm_raw_max_tokens")),
+    ("🗜️ GLM compaction", "GLM compaction & budgets",
+     ("glm_compact_days", "glm_compact_max_tokens",
+      "glm_recompact_raw_tokens")),
     ("🔁 GLM agent", "GLM agent loop",
-     ("glm_max_tool_rounds",)),
+     ("glm_max_tool_rounds", "glm_show_reasoning")),
     ("🔌 GLM endpoint", "GLM endpoint & keys",
      ("glm_base_url", "glm_api_key", "glm_system_prompt",
       "glm_max_compaction_input")),
@@ -51,13 +59,13 @@ _GROUPS = (
      ("github_token",)),
     ("🤖 Clai model", "Clai model & output",
      ("answer_model", "compact_model", "max_output_tokens",
-      "max_context_tokens", "max_compaction_input")),
+       "max_context_tokens", "max_compaction_input")),
     ("📖 Clai context", "Clai context & compaction",
      ("compact_days", "raw_hours", "raw_max_tokens",
-      "compact_max_tokens", "recompact_raw_tokens")),
+       "compact_max_tokens", "recompact_raw_tokens")),
     ("🎨 Clai misc", "Clai misc",
      ("image_lookback", "search_max_tokens", "system_prompt",
-      "brave_api_key")),
+       "brave_api_key")),
 )
 
 # Human-readable field labels for the grouped setting forms (≤45 chars).
@@ -104,6 +112,11 @@ _HUMAN_LABELS = {
     "glm_price_cache": "Cache-read $/M tokens",
 }
 
+# Section accent colours for the panel containers (informational identity,
+# never decorative): blurple = identity/entry points, grey = data.
+_ACCENT_IDENTITY = 0x5865F2
+_ACCENT_DATA = 0x7F8C8D
+
 
 async def _is_bot_admin(bot, user) -> bool:
     """Bot owner OR has the Bot Admin role (same rule as !claiconfig)."""
@@ -148,6 +161,57 @@ def _field_placeholder(key, value):
     return (ph + " · blank = keep")[:100]
 
 
+def _prefill(key, value):
+    """Text Input pre-fill: the current value, so the operator edits a known
+    value Instead of re-typing from memory. Secrets are never pre-filled."""
+    if key in SECRET_SETTINGS or value is None or value == "":
+        return None
+    return str(value)[:4000]
+
+
+def _is_boolean_setting(key):
+    """True for the on/off toggle settings, which the group modal renders as
+    a Checkbox rather than a text field. `glm_thinking_backend` is an enum,
+    not a boolean, so it is excluded even though its default is 'off'."""
+    return (key not in ENUM_SETTINGS
+            and SETTINGS_SPEC[key][0] in ("on", "off"))
+
+
+def _group_short_name(label):
+    """Group display label without its leading emoji, for the values table."""
+    return " ".join(label.split(" ")[1:]) or label
+
+
+def _compact_value(key, value):
+    """Very short value string for the panel's values table and select
+    descriptions. Secrets show as ✓/✗ only, never the value."""
+    if key in SECRET_SETTINGS:
+        return "✓" if value else "✗"
+    if value is None or value == "":
+        return "—"
+    text = str(value)
+    return text if len(text) <= 24 else text[:21] + "…"
+
+
+def _values_table(settings):
+    """Monospace readout: one line per settings group with its current
+    values, plus the tools-off line. The whole system state at zero clicks."""
+    lines = []
+    for label, _title, fields in _GROUPS:
+        vals = " · ".join(_compact_value(k, settings.get(k)) for k in fields)
+        lines.append(f"{_group_short_name(label):<12} {vals}")
+    disabled = _glm_disabled_tools(settings)
+    tools = ", ".join(sorted(disabled)) if disabled else "none — all 12 enabled"
+    lines.append(f"{'GLM tools off':<12} {tools}")
+    return "```\n" + "\n".join(lines) + "\n```"
+
+
+def _group_summary(fields, settings):
+    """Live per-group values for a select-option description (≤100 chars)."""
+    return _clip(" · ".join(f"{k}={_compact_value(k, settings.get(k))}"
+                            for k in fields), 100)
+
+
 def _chunk_lines(lines, limit=3900):
     """Split lines into Discord-message-sized chunks."""
     chunks, cur = [], ""
@@ -169,30 +233,89 @@ def _confirm_text(key, value, channel_id):
     return f"✅ `{key}` set to **{value}** for {scope}"
 
 
-class _GroupModal(discord.ui.Modal):
-    """Edit a group of settings in one form. Blank field keeps the current
-    value; a reset word (`default`/`none`/`reset`/`clear`) restores the
-    setting's default."""
+def _fresh_panel(panel):
+    """A new panel view reflecting current settings. V2 messages can't be
+    patched in place, so anything that changes the data rebuilds the panel."""
+    fresh = _PanelView(panel.cache, panel.guild_id, panel.channel_id,
+                       panel.settings, panel.server_scope)
+    fresh.message = panel.message
+    return fresh
 
-    def __init__(self, cache, guild_id, channel_id, title, fields, settings):
+
+async def _refresh_panel_message(panel):
+    """Re-render the panel message after a modal changed settings."""
+    if panel is None or panel.message is None:
+        return
+    fresh = _fresh_panel(panel)
+    await fresh.refresh_acl_button()
+    await panel.message.edit(view=fresh)
+
+
+class _GroupModal(discord.ui.Modal):
+    """Edit a group of settings in one Label-wrapped form. Enum settings get
+    a Radio Group; everything else a pre-filled Text Input. Blank field keeps
+    the current value; a reset word (`default`/`none`/`reset`/`clear`)
+    restores the setting's default."""
+
+    def __init__(self, cache, guild_id, channel_id, title, fields, settings,
+                 panel=None):
         super().__init__(title=title[:45])
         self.cache = cache
         self.guild_id = guild_id
         self.channel_id = channel_id
         self.fields = fields
+        self.panel = panel
+        self._components = {}
         for key in fields:
-            self.add_item(discord.ui.TextInput(
-                label=_HUMAN_LABELS.get(key, key)[:45],
-                placeholder=_field_placeholder(key, settings.get(key)),
+            label_wrap, comp = self._field(key, settings.get(key))
+            self._components[key] = comp
+            self.add_item(label_wrap)
+
+    def _field(self, key, value):
+        """Build one Label-wrapped field. Returns (label_wrapper, inner
+        component) so the caller can keep a handle on the Radio Group /
+        Text Input itself for reading the submitted value."""
+        label = _HUMAN_LABELS.get(key, key)[:45]
+        if key in ENUM_SETTINGS:
+            allowed = ENUM_SETTINGS[key]
+            comp = discord.ui.RadioGroup(
+                custom_id=f"rg::{key}",
                 required=False,
-                style=(discord.TextStyle.paragraph if key.endswith("system_prompt")
-                       else discord.TextStyle.short),
-            ))
+                options=[discord.RadioGroupOption(
+                    label=v, value=v, default=(value == v))
+                    for v in allowed])
+            return (discord.ui.Label(text=label,
+                                     description=f"now: {value or 'unset'}",
+                                     component=comp), comp)
+        if _is_boolean_setting(key):
+            comp = discord.ui.Checkbox(
+                custom_id=f"cb::{key}",
+                default=str(value).lower() in ("on", "true", "yes", "1"))
+            return (discord.ui.Label(text=label,
+                                     description="checked = on · unchecked = off",
+                                     component=comp), comp)
+        comp = discord.ui.TextInput(
+            custom_id=f"ti::{key}",
+            placeholder=_field_placeholder(key, value),
+            required=False,
+            style=(discord.TextStyle.paragraph if key.endswith("system_prompt")
+                   else discord.TextStyle.short),
+            default=_prefill(key, value),
+        )
+        return (discord.ui.Label(text=label,
+                                 description=_field_placeholder(key, value),
+                                 component=comp), comp)
 
     async def on_submit(self, interaction: discord.Interaction):
         lines = []
-        for idx, key in enumerate(self.fields):
-            raw = (self.children[idx].value or "").strip()
+        for key in self.fields:
+            comp = self._components[key]
+            if isinstance(comp, discord.ui.RadioGroup):
+                raw = comp.value
+            elif isinstance(comp, discord.ui.Checkbox):
+                raw = "on" if comp.value else "off"
+            else:
+                raw = (comp.value or "").strip()
             if not raw:
                 continue  # blank keeps the current value
             if raw.lower() in _RESET_WORDS:
@@ -202,18 +325,22 @@ class _GroupModal(discord.ui.Modal):
                          else _confirm_text(key, raw, self.channel_id))
         await interaction.response.send_message(
             "\n".join(lines) if lines else "Nothing changed.", ephemeral=True)
+        await _refresh_panel_message(self.panel)
 
 
 class _ScopeButton(discord.ui.Button):
     def __init__(self, panel):
-        super().__init__(
-            label="🌐 Scope: server-wide" if panel.server_scope else "📍 Scope: this channel",
-            style=discord.ButtonStyle.primary)
+        super().__init__(label=self._label(panel),
+                         style=discord.ButtonStyle.primary,
+                         custom_id="aiconfig_scope")
         self.panel = panel
 
+    @staticmethod
+    def _label(panel):
+        return "Scope: server-wide" if panel.server_scope else "Scope: this channel"
+
     def _refresh(self):
-        self.label = ("🌐 Scope: server-wide" if self.panel.server_scope
-                      else "📍 Scope: this channel")
+        self.label = self._label(self.panel)
 
     async def callback(self, interaction: discord.Interaction):
         self.panel.server_scope = not self.panel.server_scope
@@ -222,12 +349,12 @@ class _ScopeButton(discord.ui.Button):
 
 
 class _ToggleButton(discord.ui.Button):
-    """Instant on/off flip for one toggle setting; label states what it is
-    and whether it is currently on."""
+    """Instant on/off flip for one panel toggle. The label states what it
+    is; the state is encoded once — by colour: green = on, grey = off."""
 
     def __init__(self, panel, key, pretty):
-        super().__init__(label=self._label(panel, key, pretty),
-                         style=self._style(panel, key))
+        super().__init__(label=pretty, style=self._style(panel, key),
+                         custom_id=f"aiconfig_toggle_{key}")
         self.panel = panel
         self.key = key
         self.pretty = pretty
@@ -237,16 +364,11 @@ class _ToggleButton(discord.ui.Button):
         return str(panel.settings.get(key, "on")).lower() in ("on", "true", "yes", "1")
 
     @classmethod
-    def _label(cls, panel, key, pretty):
-        return f"{pretty}: {'ON 🟢' if cls._is_on(panel, key) else 'off ⚪️'}"
-
-    @classmethod
     def _style(cls, panel, key):
         return (discord.ButtonStyle.success if cls._is_on(panel, key)
                 else discord.ButtonStyle.secondary)
 
     def _refresh(self):
-        self.label = self._label(self.panel, self.key, self.pretty)
         self.style = self._style(self.panel, self.key)
 
     async def callback(self, interaction: discord.Interaction):
@@ -262,16 +384,18 @@ class _ToggleButton(discord.ui.Button):
 
 
 class _SettingsSelect(discord.ui.Select):
-    """One menu replacing the old wall of category buttons: pick a group,
-    get its grouped multi-field form."""
+    """Pick a settings group to open its form. Each option's description
+    carries that group's live values, so the select itself is a second data
+    surface — the operator reads before opening."""
 
     def __init__(self, panel):
         super().__init__(
             custom_id="aiconfig_settings",
-            placeholder="⚙️ Edit a settings group…",
-            options=[discord.SelectOption(label=title,
-                                          description=f"{len(fields)} settings")
-                     for title, _modal_title, fields in _GROUPS],
+            placeholder="Edit a settings group…",
+            options=[discord.SelectOption(
+                label=title,
+                description=_group_summary(fields, panel.settings))
+                for title, _modal_title, fields in _GROUPS],
             min_values=1, max_values=1)
         self.panel = panel
 
@@ -280,19 +404,11 @@ class _SettingsSelect(discord.ui.Select):
         _label, title, fields = group
         await interaction.response.send_modal(_GroupModal(
             self.panel.cache, self.panel.guild_id, self.panel.scope_id,
-            title, fields, self.panel.settings))
+            title, fields, self.panel.settings, panel=self.panel))
 
 
-def _tool_description(name: str) -> str:
-    for tool in _GLM_TOOLS:
-        if tool["function"]["name"] == name:
-            return tool["function"]["description"]
-    return "Unknown tool."
-
-
-# Human one-line summaries for the tools menu (Discord caps select-option
-# descriptions at 100 chars; the schema descriptions get chopped mid-word).
-# The full schema description still rides on the tool card.
+# Human one-line summaries for the tools modal (Checkbox Group option
+# descriptions; Discord caps them at 100 chars).
 _TOOL_SUMMARIES = {
     "web_search": "Search the live web for current events and facts beyond the model's training.",
     "fetch_url": "Fetch one http(s) URL and return its readable page text.",
@@ -316,243 +432,198 @@ def _clip(text: str, limit: int = 99) -> str:
     return text[:limit].rsplit(" ", 1)[0] + "…"
 
 
-def _card_text(panel, name: str) -> str:
-    on = name not in _glm_disabled_tools(panel.settings)
-    scope = "server-wide" if panel.server_scope else f"<#{panel.channel_id}>"
-    return (f"🧩 **{name}**\n{_tool_description(name)}\n\n"
-            f"Currently: **{'on 🟢' if on else 'off ⚪️'}** for {scope}.")
+def _tool_names():
+    return [t["function"]["name"] for t in _GLM_TOOLS]
 
 
-class _ToolCardButton(discord.ui.Button):
-    def __init__(self, card):
-        super().__init__(custom_id="aiconfig_tool_flip",
-                         style=discord.ButtonStyle.secondary)
-        self.card = card
-        self._refresh()
+class _ToolsModal(discord.ui.Modal):
+    """The GLM tools form: the master enable plus every tool as a checkbox,
+    pre-checked from the current state. One submit flips any number of
+    tools — no throwaway cards. 12 tools exceed the 10-option Checkbox Group
+    cap, so they render as two groups."""
 
-    def _refresh(self):
-        on = self.card.tool not in _glm_disabled_tools(self.card.panel.settings)
-        self.label = "Turn off ⚪️" if on else "Turn on 🟢"
-        self.style = (discord.ButtonStyle.secondary if on
-                      else discord.ButtonStyle.success)
-
-    async def callback(self, interaction: discord.Interaction):
-        panel = self.card.panel
+    def __init__(self, panel):
+        super().__init__(title="GLM tools")
+        self.panel = panel
         disabled = _glm_disabled_tools(panel.settings)
-        if self.card.tool in disabled:
-            disabled.discard(self.card.tool)
-        else:
-            disabled.add(self.card.tool)
-        new_value = ",".join(sorted(disabled))
-        ok, err = await panel.cache.set_setting(
-            panel.guild_id, panel.scope_id, "glm_tools_disabled", new_value)
+        names = _tool_names()
+        half = (len(names) + 1) // 2
+        self._groups = []
+        enabled = discord.ui.Checkbox(
+            custom_id="cb::glm_tools_enabled",
+            default=str(panel.settings.get("glm_tools_enabled", "on")).lower()
+            in ("on", "true", "yes", "1"))
+        self.add_item(discord.ui.Label(text="GLM tools enabled",
+                                       description="Master switch for tool calling",
+                                       component=enabled))
+        self._enabled = enabled
+        for part in (names[:half], names[half:]):
+            group = discord.ui.CheckboxGroup(
+                custom_id="cbg::glm_tools",
+                required=False,
+                min_values=0, max_values=len(part),
+                options=[discord.CheckboxGroupOption(
+                    label=name,
+                    description=_clip(_TOOL_SUMMARIES.get(name, ""), 100),
+                    default=(name not in disabled))
+                    for name in part])
+            self._groups.append(group)
+            self.add_item(discord.ui.Label(
+                text="Tools — checked = enabled",
+                description="Unchecked tools are added to glm_tools_disabled",
+                component=group))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        checked = set()
+        for group in self._groups:
+            checked.update(group.values)
+        names = _tool_names()
+        disabled = sorted(set(names) - checked)
+        new_value = ",".join(disabled)
+        ok, err = await self.panel.cache.set_setting(
+            self.panel.guild_id, self.panel.scope_id,
+            "glm_tools_disabled", new_value)
         if not ok:
             await interaction.response.send_message(f"❌ {err}", ephemeral=True)
             return
-        panel.settings["glm_tools_disabled"] = new_value
-        self._refresh()
-        await interaction.response.edit_message(
-            content=_card_text(panel, self.card.tool), view=self.card)
-        panel.tools_select._refresh()
-        if panel.message is not None:
-            await panel.message.edit(view=panel)
-
-
-class _ToolCardView(discord.ui.View):
-    def __init__(self, panel, tool: str):
-        super().__init__(timeout=600)
-        self.panel = panel
-        self.tool = tool
-        self.add_item(_ToolCardButton(self))
-
-
-class _ToolSelect(discord.ui.Select):
-    """Inspect or flip any single !glm tool: options show live on/off state
-    and a one-line summary; picking one opens a card with the full
-    description and a toggle."""
-
-    def __init__(self, panel):
-        super().__init__(custom_id="aiconfig_tools",
-                         placeholder="🧩 Inspect or toggle a GLM tool…")
-        self.panel = panel
-        self._refresh()
-
-    def _refresh(self):
-        disabled = _glm_disabled_tools(self.panel.settings)
-        self.options = [
-            discord.SelectOption(
-                label=f"{name} · {'ON 🟢' if name not in disabled else 'off ⚪️'}",
-                description=_TOOL_SUMMARIES.get(
-                    name) or _clip(_tool_description(name)),
-            )
-            for name in (t["function"]["name"] for t in _GLM_TOOLS)
-        ]
-
-    async def callback(self, interaction: discord.Interaction):
-        name = self.values[0]
-        await interaction.response.send_message(
-            _card_text(self.panel, name),
-            view=_ToolCardView(self.panel, name), ephemeral=True)
-
-
-async def _acl_card_text(panel, guild, include_list=False):
-    """Ephemeral card body for the AI access controls (server-wide scope)."""
-    enforced = await panel.cache.acl_is_enforced(panel.guild_id)
-    rules = await panel.cache.acl_list_rules(panel.guild_id)
-    status = "🔒 ON — rules enforced" if enforced else "🔓 OFF — everyone allowed"
-    text = (f"🔐 **AI access** (server-wide)\n"
-            f"Enforcement: **{status}**\n"
-            f"Rules: {len(rules)}")
-    if include_list:
-        if not rules:
-            text += "\n(no rules — fails open, everyone allowed)"
+        self.panel.settings["glm_tools_disabled"] = new_value
+        lines = [_confirm_text("glm_tools_disabled", new_value or "(none)",
+                               self.panel.channel_id)]
+        enabled_new = "on" if self._enabled.value else "off"
+        ok2, err2 = await self.panel.cache.set_setting(
+            self.panel.guild_id, self.panel.scope_id,
+            "glm_tools_enabled", enabled_new)
+        if ok2:
+            self.panel.settings["glm_tools_enabled"] = enabled_new
+            lines.append(_confirm_text("glm_tools_enabled", enabled_new,
+                                       self.panel.channel_id))
         else:
-            text += "\n" + render_acl_rules(rules, guild)
-    return text
+            lines.append(f"❌ `glm_tools_enabled`: {err2}")
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+        await _refresh_panel_message(self.panel)
 
 
-class _AclUserModal(discord.ui.Modal):
-    """Add an AI access rule (user + allow/deny) or remove one by order."""
+def _rule_line(rule, guild) -> str:
+    """One-line rendering of an ACL rule for the modal's inline list and
+    remove-select descriptions. Unknown members fall back to the raw id."""
+    if rule["wildcard"]:
+        target = "everyone"
+    else:
+        names = []
+        for uid in rule["user_ids"]:
+            user = guild.get_member(uid) if guild is not None else None
+            names.append(user.display_name if user else str(uid))
+        target = ", ".join(names)
+    return f"#{rule['rule_order']}: {target} → {rule['action']}"
 
-    def __init__(self, panel, action):
+
+class _AclModal(discord.ui.Modal):
+    """AI access controls in one form: enforcement checkbox, the rule list
+    inline, a User Select + Radio Group to add a rule without typing, and a
+    String Select to remove an existing rule by order."""
+
+    def __init__(self, panel, enforced, rules, guild=None):
+        super().__init__(title="AI access")
         self.panel = panel
-        self.action = action
-        if action == "add":
-            super().__init__(title="AI access: add rule")
-            self.add_item(discord.ui.TextInput(
-                label="User — name, mention, ID, or 'wildcard'",
-                placeholder="e.g. @someone, a name, or wildcard",
-                required=True, max_length=64))
-            self.add_item(discord.ui.TextInput(
-                label="Action — allow or deny",
-                placeholder="allow", required=True, max_length=5))
+        self.enforce_default = enforced
+        self.enforce = discord.ui.Checkbox(
+            custom_id="cb::acl_enforce", default=enforced)
+        self.add_item(discord.ui.Label(
+            text="Enforce rules",
+            description="Off = everyone allowed; on = only rules apply",
+            component=self.enforce))
+        if rules:
+            text = "Rules:\n" + "\n".join(_rule_line(r, guild) for r in rules)
         else:
-            super().__init__(title="AI access: remove rule")
-            self.add_item(discord.ui.TextInput(
-                label="Rule order (see the list)",
-                placeholder="e.g. 1", required=True, max_length=8))
+            text = "Rules: none — fails open, everyone allowed"
+        self.add_item(discord.ui.TextDisplay(text[:4000]))
+        self._user_select = discord.ui.UserSelect(
+            custom_id="sel::acl_users",
+            placeholder="Members for the new rule…",
+            min_values=1, max_values=10)
+        self.add_item(discord.ui.Label(
+            text="Add a rule — pick members",
+            description="Choose who the rule applies to",
+            component=self._user_select))
+        self._action_group = discord.ui.RadioGroup(
+            custom_id="rg::acl_action",
+            options=[discord.RadioGroupOption(label="allow", value="allow",
+                                              default=True),
+                     discord.RadioGroupOption(label="deny", value="deny")],
+            required=False)
+        self.add_item(discord.ui.Label(
+            text="Action",
+            component=self._action_group))
+        self._remove_select = None
+        if rules:
+            self._remove_select = discord.ui.Select(
+                custom_id="sel::acl_remove",
+                placeholder="Remove an existing rule…",
+                options=[discord.SelectOption(
+                    label=f"Rule #{r['rule_order']}",
+                    value=str(r["rule_order"]),
+                    description=_clip(_rule_line(r, guild), 100))
+                    for r in rules])
+            self.add_item(discord.ui.Label(
+                text="Remove a rule",
+                description="Pick an existing rule to delete",
+                component=self._remove_select))
 
     async def on_submit(self, interaction: discord.Interaction):
-        if self.action == "add":
-            target = (self.children[0].value or "").strip()
-            act = (self.children[1].value or "").strip().lower()
-            if act not in ("allow", "deny"):
-                await interaction.response.send_message(
-                    "❌ Action must be `allow` or `deny`.", ephemeral=True)
-                return
-            if target.lower() in ("wildcard", "*", "everyone", "@everyone"):
+        lines = []
+        enforced_new = bool(self.enforce.value)
+        if enforced_new != self.enforce_default:
+            await self.panel.cache.acl_set_enforced(self.panel.guild_id, enforced_new)
+            lines.append(f"✅ Enforcement {'ON' if enforced_new else 'OFF'}")
+        users = list(self._user_select.values or [])
+        action = self._action_group.value
+        if users and action:
+            for member in users:
                 order = await self.panel.cache.acl_add_rule(
-                    self.panel.guild_id, [0], act, interaction.user.id)
-                await interaction.response.send_message(
-                    f"✅ Added rule #{order}: **everyone** → {act}.", ephemeral=True)
-                return
-            member = await resolve_ai_member(interaction.guild, target)
-            if member is None:
-                await interaction.response.send_message(
-                    "❌ Couldn't resolve that user — use a mention, ID, or an "
-                    "unambiguous name.", ephemeral=True)
-                return
-            order = await self.panel.cache.acl_add_rule(
-                self.panel.guild_id, [member.id], act, interaction.user.id)
-            await interaction.response.send_message(
-                f"✅ Added rule #{order}: **{member.display_name}** → {act}.",
-                ephemeral=True)
-        else:
-            try:
-                order = int((self.children[0].value or "").strip())
-            except ValueError:
-                await interaction.response.send_message(
-                    "❌ Rule order must be a number.", ephemeral=True)
-                return
+                    self.panel.guild_id, [member.id], action,
+                    interaction.user.id)
+                lines.append(f"✅ Added rule #{order}: **{member.display_name}**"
+                             f" → {action}")
+        if self._remove_select is not None and self._remove_select.values:
+            order = int(self._remove_select.values[0])
             removed = await self.panel.cache.acl_remove_rule(self.panel.guild_id, order)
-            if removed:
-                await interaction.response.send_message(
-                    f"❌ Removed rule #{order}.", ephemeral=True)
-            else:
-                await interaction.response.send_message(
-                    f"❌ No rule #{order} — check `!clai-acl list`.", ephemeral=True)
+            lines.append(f"✅ Removed rule #{order}." if removed
+                         else f"❌ No rule #{order} — check `!clai-acl list`.")
+        await interaction.response.send_message(
+            "\n".join(lines) if lines else "Nothing changed.", ephemeral=True)
+        await _refresh_panel_message(self.panel)
 
 
-class _AclEnforceBtn(discord.ui.Button):
-    def __init__(self, card):
-        super().__init__(custom_id="aiconfig_acl_enforce")
-        self.card = card
-        self._sync_label()
-
-    def _sync_label(self):
-        enforced = self.card.enforced
-        self.label = f"{'🔒' if enforced else '🔓'} Enforce: {'ON' if enforced else 'OFF'}"
-        self.style = (discord.ButtonStyle.success if enforced
-                      else discord.ButtonStyle.secondary)
-
-    async def callback(self, interaction: discord.Interaction):
-        await self.card.panel.cache.acl_set_enforced(
-            self.card.panel.guild_id, not self.card.enforced)
-        self.card.enforced = not self.card.enforced
-        self._sync_label()
-        await interaction.response.edit_message(
-            content=await _acl_card_text(self.card.panel, interaction.guild,
-                                         include_list=True),
-            view=self.card)
-
-
-class _AclListBtn(discord.ui.Button):
-    def __init__(self, card):
-        super().__init__(label="📋 List", custom_id="aiconfig_acl_list")
-        self.card = card
-
-    async def callback(self, interaction: discord.Interaction):
-        await interaction.response.edit_message(
-            content=await _acl_card_text(self.card.panel, interaction.guild,
-                                         include_list=True),
-            view=self.card)
-
-
-class _AclAddBtn(discord.ui.Button):
-    def __init__(self, card):
-        super().__init__(label="➕ Add user…", custom_id="aiconfig_acl_add")
-        self.card = card
-
-    async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(
-            _AclUserModal(self.card.panel, "add"))
-
-
-class _AclRemoveBtn(discord.ui.Button):
-    def __init__(self, card):
-        super().__init__(label="➖ Remove…", custom_id="aiconfig_acl_remove")
-        self.card = card
-
-    async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(
-            _AclUserModal(self.card.panel, "remove"))
-
-
-class _AclCardView(discord.ui.View):
-    def __init__(self, panel, enforced):
-        super().__init__(timeout=600)
+class _ToolsButton(discord.ui.Button):
+    def __init__(self, panel):
+        super().__init__(label=f"GLM tools… ({len(_GLM_TOOLS)})",
+                         style=discord.ButtonStyle.secondary,
+                         custom_id="aiconfig_tools_modal")
         self.panel = panel
-        self.enforced = enforced
-        self.add_item(_AclEnforceBtn(self))
-        self.add_item(_AclListBtn(self))
-        self.add_item(_AclAddBtn(self))
-        self.add_item(_AclRemoveBtn(self))
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(_ToolsModal(self.panel))
 
 
 class _AclButton(discord.ui.Button):
     def __init__(self, panel):
-        super().__init__(label="🔐 AI access",
-                         style=discord.ButtonStyle.secondary)
+        super().__init__(label="AI access…",
+                         style=discord.ButtonStyle.secondary,
+                         custom_id="aiconfig_acl_modal")
         self.panel = panel
 
     async def callback(self, interaction: discord.Interaction):
         enforced = await self.panel.cache.acl_is_enforced(self.panel.guild_id)
-        await interaction.response.send_message(
-            await _acl_card_text(self.panel, interaction.guild),
-            view=_AclCardView(self.panel, enforced), ephemeral=True)
+        rules = await self.panel.cache.acl_list_rules(self.panel.guild_id)
+        await interaction.response.send_modal(
+            _AclModal(self.panel, enforced, rules, interaction.guild))
 
 
-class _PanelView(discord.ui.View):
+class _PanelView(discord.ui.LayoutView):
+    """The /aiconfig panel: one Components V2 message. Container 1 = identity
+    + scope + the two one-tap toggles; Container 2 = the zero-click values
+    table; Container 3 = the settings select and the two modal entry points."""
+
     def __init__(self, cache, guild_id, channel_id, settings, server_scope=False):
         super().__init__(timeout=600)
         self.cache = cache
@@ -561,19 +632,40 @@ class _PanelView(discord.ui.View):
         self.settings = settings
         self.server_scope = server_scope
         self.message = None  # set by the /aiconfig command for live refresh
-        # Row 1: scope + the four most-flicked toggles
-        self.add_item(_ScopeButton(self))
-        for key, pretty in _TOGGLES[:4]:
-            self.add_item(_ToggleButton(self, key, pretty))
-        # Row 2: the remaining toggles + AI access controls
-        for key, pretty in _TOGGLES[4:]:
-            self.add_item(_ToggleButton(self, key, pretty))
-        self.add_item(_AclButton(self))
-        # Rows 3-4: settings groups and per-tool controls as menus
+        self._build()
+
+    def _build(self):
+        controls = discord.ui.ActionRow(_ScopeButton(self))
+        for key, pretty in _TOGGLES:
+            controls.add_item(_ToggleButton(self, key, pretty))
+        identity = discord.ui.Container(
+            discord.ui.TextDisplay(f"AI settings — <#{self.channel_id}>"),
+            discord.ui.TextDisplay(
+                "Toggles — green = on · grey = off · one tap to flip."),
+            controls,
+            accent_color=_ACCENT_IDENTITY)
+        data = discord.ui.Container(
+            discord.ui.TextDisplay(_values_table(self.settings)),
+            accent_color=_ACCENT_DATA)
         self.settings_select = _SettingsSelect(self)
-        self.tools_select = _ToolSelect(self)
-        self.add_item(self.settings_select)
-        self.add_item(self.tools_select)
+        self.tools_button = _ToolsButton(self)
+        self.acl_button = _AclButton(self)
+        edit = discord.ui.Container(
+            discord.ui.ActionRow(self.settings_select),
+            discord.ui.ActionRow(self.tools_button, self.acl_button),
+            accent_color=_ACCENT_IDENTITY)
+        self.add_item(identity)
+        self.add_item(discord.ui.Separator())
+        self.add_item(data)
+        self.add_item(discord.ui.Separator())
+        self.add_item(edit)
+
+    async def refresh_acl_button(self):
+        """Live state on the entry button: enforcement + rule count."""
+        enforced = await self.cache.acl_is_enforced(self.guild_id)
+        rules = await self.cache.acl_list_rules(self.guild_id)
+        self.acl_button.label = (f"AI access — {'ON' if enforced else 'OFF'}"
+                                f" · {len(rules)} rules")
 
     @property
     def scope_id(self):
@@ -615,11 +707,8 @@ class AIConfig(commands.Cog):
                                                         interaction.channel.id)
         view = _PanelView(self.ai_cache, interaction.guild.id,
                           interaction.channel.id, settings)
-        msg = await interaction.response.send_message(
-            f"⚙️ **AI settings** — <#{interaction.channel.id}>\n"
-            "Toggles flip instantly (green = on). The menus open grouped "
-            "setting forms and tool cards — each shows its current state.",
-            view=view, ephemeral=True)
+        await view.refresh_acl_button()
+        msg = await interaction.response.send_message(view=view, ephemeral=True)
         view.message = msg
 
     async def _run_config(self, interaction: discord.Interaction, key, value,
