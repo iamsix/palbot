@@ -10,12 +10,13 @@ import discord
 from discord.ext import commands
 
 from modules.ai_cache import AICache, SETTINGS_SPEC
-from modules.aiconfig import (AIConfig, _AclCardView, _AclUserModal, _GROUPS,
-                              _GroupModal, _HUMAN_LABELS, _PanelView, _TOGGLES,
-                              _TOOL_SUMMARIES, _ToolCardView,
-                              _field_placeholder, _fmt_current,
-                              _glm_settings_autocomplete,
-                              _settings_autocomplete)
+from modules.aiconfig import (AIConfig, _AclModal, _GROUPS, _GroupModal,
+                              _HUMAN_LABELS, _PanelView, _ScopeButton,
+                              _ToggleButton, _ToolsModal, _TOGGLES,
+                              _TOOL_SUMMARIES, _clip, _field_placeholder,
+                              _fmt_current, _glm_settings_autocomplete,
+                              _settings_autocomplete, _values_table)
+from modules.copilot import _GLM_TOOLS
 
 
 def mock_interaction(guild_id=1, channel_id=11):
@@ -109,17 +110,30 @@ class FormattingTests(unittest.TestCase):
         ph = _field_placeholder("glm_model", "x" * 500)
         self.assertLessEqual(len(ph), 100)
 
+    def test_clip_respects_limit(self):
+        # The ellipsis counts toward the cap; _clip must never exceed it.
+        self.assertLessEqual(len(_clip("word " * 100, 100)), 100)
+        self.assertLessEqual(len(_clip("x" * 200, 100)), 100)
+
 
 class PanelCoverageTests(unittest.TestCase):
     def test_groups_and_toggles_cover_all_settings_exactly_once(self):
         grouped = [k for _label, _title, fields in _GROUPS for k in fields]
         toggled = [k for k, _pretty in _TOGGLES]
-        # glm_tools_disabled lives in the tools menu, not a group or toggle
-        all_keys = grouped + toggled + ["glm_tools_disabled"]
-        self.assertEqual(len(all_keys), len(set(all_keys)), "duplicate setting")
-        self.assertEqual(set(all_keys), set(SETTINGS_SPEC), "coverage mismatch")
+        # The tools modal owns the GLM tools master switch + the disabled list.
+        tools_modal = ["glm_tools_enabled", "glm_tools_disabled"]
+        # `enabled` (Clai commands) is intentionally off-panel — the owner
+        # handles CLAI separately and sets it via /claiconfig. It is the one
+        # known exception to panel coverage.
+        off_panel = ["enabled"]
+        covered = grouped + toggled + tools_modal
+        self.assertEqual(len(covered), len(set(covered)), "duplicate setting")
+        self.assertFalse(set(covered) & set(off_panel), "off-panel setting leaked")
+        self.assertEqual(set(covered) | set(off_panel), set(SETTINGS_SPEC),
+                         "coverage mismatch")
 
     def test_group_modals_fit_five_fields(self):
+        # Discord caps a modal at 5 top-level components; each field is one.
         for _label, _title, fields in _GROUPS:
             self.assertLessEqual(len(fields), 5)
 
@@ -132,6 +146,12 @@ class PanelCoverageTests(unittest.TestCase):
         for key, label in _HUMAN_LABELS.items():
             self.assertLessEqual(len(label), 45, key)
             self.assertNotEqual(label, key, f"{key} has no human label")
+
+    def test_panel_toggles_are_only_glm_enabled_and_debug(self):
+        # Owner adjustment: the panel's instant-flip toggles are ONLY these
+        # two. `enabled`, `glm_tools_enabled`, `glm_show_reasoning`, and
+        # `context` all live elsewhere (off-panel / tools / agent / context).
+        self.assertEqual([k for k, _p in _TOGGLES], ["glm_enabled", "debug"])
 
 
 class PanelViewTests(unittest.IsolatedAsyncioTestCase):
@@ -149,30 +169,42 @@ class PanelViewTests(unittest.IsolatedAsyncioTestCase):
         settings = await self.cache.get_all_settings(1, 11)
         return _PanelView(self.cache, 1, 11, settings, **kwargs)
 
+    async def test_panel_is_components_v2(self):
+        panel = await self._panel()
+        # One Components V2 message: 3 containers + 2 separators at top level.
+        self.assertTrue(panel.has_components_v2())
+        self.assertEqual(len(panel.children), 5)
+
     async def test_panel_layout(self):
         panel = await self._panel()
-        buttons = [i for i in panel.children if isinstance(i, discord.ui.Button)]
-        selects = [i for i in panel.children if isinstance(i, discord.ui.Select)]
-        # 1 scope + 6 toggles + AI access; groups and tools live in menus
-        self.assertEqual(len(buttons), 8)
-        self.assertEqual(len(selects), 2)
+        buttons = [i for i in panel.walk_children()
+                   if isinstance(i, discord.ui.Button)]
+        selects = [i for i in panel.walk_children()
+                   if isinstance(i, discord.ui.Select)]
+        # 1 scope + 2 toggles + tools entry + ACL entry; the nine-ish groups
+        # live in the single settings select, not as buttons.
+        self.assertEqual(len(buttons), 5)
+        self.assertEqual(len(selects), 1)
         self.assertEqual(panel.scope_id, 11)
 
-    async def test_toggle_labels_state_the_setting_and_state(self):
+    async def test_toggle_buttons_use_colour_for_state_only(self):
         panel = await self._panel()
-        labels = [b.label for b in panel.children if isinstance(b, discord.ui.Button)]
-        # debug defaults to "off"
-        self.assertIn("🔧 Debug line: off ⚪️", labels)
-        # glm_show_reasoning defaults to "off"
-        self.assertIn("🧠 Reasoning display: off ⚪️", labels)
-        # these default to "on"
-        self.assertIn("🔧 GLM tools: ON 🟢", labels)
-        self.assertIn("📜 History context: ON 🟢", labels)
+        toggles = {i.key: i for i in panel.walk_children()
+                   if isinstance(i, _ToggleButton)}
+        # Labels are the plain setting names — no emoji, no ON/off text.
+        self.assertEqual(set(toggles), {"glm_enabled", "debug"})
+        self.assertEqual(toggles["glm_enabled"].label, "GLM commands")
+        self.assertEqual(toggles["debug"].label, "Debug line")
+        # State is encoded once — by colour: glm_enabled defaults on (green),
+        # debug defaults off (grey).
+        self.assertEqual(toggles["glm_enabled"].style,
+                         discord.ButtonStyle.success)
+        self.assertEqual(toggles["debug"].style, discord.ButtonStyle.secondary)
 
     async def test_scope_button_flips_server_scope(self):
         panel = await self._panel()
-        scope_btn = next(i for i in panel.children
-                         if isinstance(i, discord.ui.Button) and "Scope" in i.label)
+        scope_btn = next(i for i in panel.walk_children()
+                         if isinstance(i, _ScopeButton))
         interaction = mock_interaction()
         await scope_btn.callback(interaction)
         self.assertTrue(panel.server_scope)
@@ -180,24 +212,32 @@ class PanelViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("server-wide", scope_btn.label)
         interaction.response.edit_message.assert_awaited_once()
 
-    async def test_toggle_button_flips_setting_and_label(self):
-        panel = await self._panel()
+    async def test_toggle_button_flips_setting_and_colour(self):
+        # Build the panel with debug already on so the toggle's colour reflects
+        # the current state (state is encoded by colour, computed at build).
         await self.cache.set_setting(1, 11, "debug", "on")
-        panel.settings["debug"] = "on"
-        toggle = next(i for i in panel.children
-                      if isinstance(i, discord.ui.Button) and "Debug line" in i.label)
+        panel = await self._panel()
+        toggle = next(i for i in panel.walk_children()
+                      if isinstance(i, _ToggleButton) and i.key == "debug")
+        self.assertEqual(toggle.style, discord.ButtonStyle.success)  # on -> green
         interaction = mock_interaction()
         await toggle.callback(interaction)
         self.assertEqual(await self.cache.get_setting(1, 11, "debug"), "off")
-        self.assertIn("🔧 Debug line: off ⚪️", toggle.label)
-        self.assertEqual(toggle.style, discord.ButtonStyle.secondary)
+        self.assertEqual(toggle.style, discord.ButtonStyle.secondary)  # off -> grey
         interaction.response.edit_message.assert_awaited_once()
+
+    async def test_settings_select_descriptions_carry_live_values(self):
+        panel = await self._panel()
+        select = panel.settings_select
+        # One option per settings group, each with a live-values description.
+        self.assertEqual(len(select.options), len(_GROUPS))
+        pricing = next(o for o in select.options if o.label == "💰 GLM pricing")
+        self.assertIn("glm_price_input", pricing.description)
+        self.assertLessEqual(len(pricing.description), 100)
 
     async def test_settings_select_opens_group_modal(self):
         panel = await self._panel()
-        select = next(i for i in panel.children
-                      if isinstance(i, discord.ui.Select)
-                      and i.custom_id == "aiconfig_settings")
+        select = panel.settings_select
         select._values = ["💰 GLM pricing"]
         interaction = mock_interaction()
         await select.callback(interaction)
@@ -206,65 +246,122 @@ class PanelViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(modal, _GroupModal)
         self.assertEqual(modal.fields,
                          ("glm_price_input", "glm_price_output",
-                          "glm_price_cache"))
+                           "glm_price_cache"))
 
-    async def test_tools_select_shows_state_and_opens_card(self):
+    async def test_values_table_shows_every_group_at_zero_clicks(self):
         panel = await self._panel()
-        select = next(i for i in panel.children
-                      if isinstance(i, discord.ui.Select)
-                      and i.custom_id == "aiconfig_tools")
-        labels = [o.label for o in select.options]
-        self.assertIn("web_search · ON 🟢", labels)
-        await self.cache.set_setting(1, 11, "glm_tools_disabled", "web_search")
-        panel.settings["glm_tools_disabled"] = "web_search"
-        select._refresh()
-        self.assertIn("web_search · off ⚪️",
-                      [o.label for o in select.options])
-        select._values = ["get_role_info"]
-        interaction = mock_interaction()
-        await select.callback(interaction)
-        text = interaction.response.send_message.await_args.args[0]
-        self.assertIn("**get_role_info**", text)
-        self.assertIn("Currently: **on 🟢**", text)
+        table = _values_table(panel.settings)
+        self.assertTrue(table.startswith("```"))
+        # Every group's short name appears in the monospace readout.
+        for label, _t, _f in _GROUPS:
+            short = " ".join(label.split(" ")[1:])
+            self.assertIn(short, table)
+        # The tools-off line is present.
+        self.assertIn("GLM tools off", table)
+        # Secrets are masked to ✓/✗, never the raw value (defaults unset -> ✗).
+        self.assertIn("✗", table)
 
-    async def test_tool_menu_descriptions_are_clean_summaries(self):
-        panel = await self._panel()
-        select = next(i for i in panel.children
-                      if getattr(i, "custom_id", None) == "aiconfig_tools")
-        self.assertEqual(len(select.options), len(_TOOL_SUMMARIES))
-        for option in select.options:
-            name = option.label.split(" · ")[0]
-            # Human summaries, never mid-word truncations of the schema text
-            self.assertEqual(option.description, _TOOL_SUMMARIES[name])
-            self.assertLessEqual(len(option.description), 100)
-
-    async def test_tool_card_button_flips_disabled_list(self):
-        panel = await self._panel()
-        btn = _ToolCardView(panel, "web_search").children[0]
-        interaction = mock_interaction()
-        await btn.callback(interaction)
-        self.assertEqual(await self.cache.get_setting(1, 11, "glm_tools_disabled"),
-                         "web_search")
-        await btn.callback(interaction)
-        self.assertEqual(await self.cache.get_setting(1, 11, "glm_tools_disabled"),
-                         "")
-        self.assertEqual(interaction.response.edit_message.await_count, 2)
-
-    async def test_modal_placeholders_show_current_values(self):
+    async def test_group_modal_prefills_current_values(self):
         panel = await self._panel()
         await self.cache.set_setting(1, 11, "glm_max_output_tokens", "2500")
         panel.settings["glm_max_output_tokens"] = 2500
         modal = _GroupModal(self.cache, 1, 11, "GLM model & output",
                             ("glm_max_output_tokens", "glm_max_thinking_tokens"),
                             panel.settings)
-        ph = modal.children[0].placeholder
-        self.assertIn("now: 2500", ph)
-        self.assertNotIn("(default)", ph)
-        # thinking budget untouched -> still at default
-        self.assertIn("(default)", modal.children[1].placeholder)
+        # The numeric field is pre-filled with the current value.
+        self.assertEqual(modal._components["glm_max_output_tokens"].default,
+                         "2500")
+        # Thinking budget untouched -> pre-filled with its default.
+        self.assertEqual(
+            modal._components["glm_max_thinking_tokens"].default,
+            str(SETTINGS_SPEC["glm_max_thinking_tokens"][0]))
+
+    async def test_group_modal_submit_updates_panel_settings(self):
+        # Submitting a group modal must keep the in-memory panel settings in
+        # sync so the rebuilt values-table isn't stale.
+        panel = await self._panel()
+        modal = _GroupModal(self.cache, 1, 11, "GLM pricing ($/M tokens)",
+                            ("glm_price_input",), panel.settings, panel=panel)
+        modal._components["glm_price_input"]._value = "0.75"
+        interaction = mock_interaction()
+        await modal.on_submit(interaction)
+        self.assertEqual(panel.settings["glm_price_input"], "0.75")
+        self.assertEqual(await self.cache.get_setting(1, 11, "glm_price_input"),
+                         0.75)
+
+    async def test_group_modal_uses_radio_group_for_enum(self):
+        panel = await self._panel()
+        modal = _GroupModal(self.cache, 1, 11, "GLM model & output",
+                            ("glm_thinking_backend",), panel.settings)
+        comp = modal._components["glm_thinking_backend"]
+        self.assertIsInstance(comp, discord.ui.RadioGroup)
+        # Options are the enum values, current one pre-selected.
+        self.assertEqual([o.value for o in comp._underlying.options],
+                         ["off", "strata"])
 
 
-class AclPanelTests(unittest.IsolatedAsyncioTestCase):
+class ToolsModalTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cache = AICache(os.path.join(self.tmp.name, "logs"))
+
+        async def _cleanup():
+            await self.cache.close()
+            self.tmp.cleanup()
+
+        self.addAsyncCleanup(_cleanup)
+
+    async def _panel(self):
+        settings = await self.cache.get_all_settings(1, 11)
+        return _PanelView(self.cache, 1, 11, settings)
+
+    async def test_tools_modal_covers_all_tools_plus_master(self):
+        panel = await self._panel()
+        modal = _ToolsModal(panel)
+        # The master enable checkbox is present (owner adjustment #2).
+        cbs = [i for i in modal.walk_children()
+               if isinstance(i, discord.ui.Checkbox)]
+        self.assertEqual([c.custom_id for c in cbs], ["cb::glm_tools_enabled"])
+        # The two checkbox groups together cover all 12 GLM tools.
+        covered = set()
+        for g in modal._groups:
+            covered.update(o.value for o in g._underlying.options)
+        self.assertEqual(covered, {t["function"]["name"] for t in _GLM_TOOLS})
+
+    async def test_tools_modal_checkbox_groups_have_distinct_custom_ids(self):
+        # Both Checkbox Groups need unique custom_ids or discord.py dispatches
+        # both submits onto the first group and the second never populates.
+        panel = await self._panel()
+        modal = _ToolsModal(panel)
+        ids = [g.custom_id for g in modal._groups]
+        self.assertEqual(len(ids), len(set(ids)))
+
+    async def test_tool_option_descriptions_are_clean_summaries(self):
+        panel = await self._panel()
+        modal = _ToolsModal(panel)
+        for g in modal._groups:
+            for opt in g._underlying.options:
+                # Human summaries, never mid-word truncations of the schema.
+                self.assertEqual(opt.description,
+                                 _clip(_TOOL_SUMMARIES[opt.value], 100))
+                self.assertLessEqual(len(opt.description), 100)
+
+    async def test_tools_modal_submit_recomputes_disabled(self):
+        panel = await self._panel()
+        modal = _ToolsModal(panel)
+        # Keep every tool enabled except web_search.
+        for g in modal._groups:
+            g._values = [o.value for o in g._underlying.options
+                         if o.value != "web_search"]
+        interaction = mock_interaction()
+        await modal.on_submit(interaction)
+        self.assertEqual(await self.cache.get_setting(1, 11, "glm_tools_disabled"),
+                         "web_search")
+        text = interaction.response.send_message.await_args.args[0]
+        self.assertIn("glm_tools_disabled", text)
+
+
+class AclModalTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.cache = AICache(os.path.join(self.tmp.name, "logs"))
@@ -291,85 +388,77 @@ class AclPanelTests(unittest.IsolatedAsyncioTestCase):
     async def _panel(self):
         return _PanelView(self.cache, 1, 11, {})
 
-    async def test_acl_button_opens_access_card(self):
+    async def test_acl_modal_shows_rule_list_inline(self):
         panel = await self._panel()
-        btn = next(i for i in panel.children
-                   if isinstance(i, discord.ui.Button) and "AI access" in i.label)
-        interaction = self._interaction()
-        await btn.callback(interaction)
-        interaction.response.send_message.assert_awaited_once()
-        text = interaction.response.send_message.await_args.args[0]
-        view = interaction.response.send_message.await_args.kwargs["view"]
-        self.assertIn("AI access", text)
-        self.assertIn("Enforcement", text)
-        self.assertIsInstance(view, _AclCardView)
-        self.assertEqual(len(view.children), 4)
-
-    async def test_enforce_toggle_flips_and_relabels(self):
-        panel = await self._panel()
-        card = _AclCardView(panel, False)
-        btn = card.children[0]
-        self.assertIn("OFF", btn.label)
-        interaction = self._interaction()
-        await btn.callback(interaction)
-        self.assertTrue(await self.cache.acl_is_enforced(1))
-        self.assertIn("ON", btn.label)
-        interaction.response.edit_message.assert_awaited_once()
-
-    async def test_add_and_remove_roundtrip(self):
-        panel = await self._panel()
-        add = _AclUserModal(panel, "add")
-        add.children[0]._values = [str(self.member.id)]  # UserSelect
-        add.children[1]._value = "allow"
-        interaction = self._interaction()
-        await add.on_submit(interaction)
-        self.assertIn("Added", interaction.response.send_message.await_args.args[0])
+        await self.cache.acl_add_rule(1, [self.member.id], "allow", 99)
         rules = await self.cache.acl_list_rules(1)
-        self.assertEqual(len(rules), 1)
-        self.assertIn(self.member.id, rules[0]["user_ids"])
-        rm = _AclUserModal(panel, "remove")
-        rm.children[0]._value = str(rules[0]["rule_order"])
-        await rm.on_submit(interaction)
-        self.assertIn("Removed", interaction.response.send_message.await_args.args[0])
-        self.assertEqual(await self.cache.acl_list_rules(1), [])
+        modal = _AclModal(panel, True, rules, self.guild)
+        # The modal is capped at five components, so the rule list rides on
+        # the remove-select option descriptions rather than a Text Display.
+        descs = [o.description for o in modal._remove_select._underlying.options]
+        self.assertTrue(any("Kpampus" in d for d in descs))
 
-    async def test_add_via_user_select_resolves_member(self):
-        # The UserSelect resolves to a Member in the live flow; the modal pulls
-        # the id off it and stores the rule, so a later name change can't
-        # orphan it. The stored value is the snowflake, not a name string.
+    async def test_acl_modal_add_rule_via_user_select_and_radio(self):
         panel = await self._panel()
-        modal = _AclUserModal(panel, "add")
-        modal.children[0]._values = [self.member]  # a resolved Member, not a string
-        modal.children[1]._value = "deny"
+        modal = _AclModal(panel, False, [], self.guild)
+        modal.enforce._value = False  # unchanged -> no enforcement write
+        modal._user_select._values = [self.member]
+        modal._action_group._value = "deny"
         interaction = self._interaction()
         await modal.on_submit(interaction)
-        self.assertIn("Added", interaction.response.send_message.await_args.args[0])
         rules = await self.cache.acl_list_rules(1)
         self.assertEqual(len(rules), 1)
         self.assertIn(self.member.id, rules[0]["user_ids"])
         self.assertEqual(rules[0]["action"], "deny")
+        self.assertIn("Added", interaction.response.send_message.await_args.args[0])
 
-    async def test_bad_action_rejected(self):
-        # The action text input must be allow/deny; anything else is rejected
-        # before the rule is written.
+    async def test_acl_modal_wildcard_checkbox_adds_everyone_rule(self):
+        # A User Select can't pick @everyone, so the wildcard rule (user 0)
+        # comes from its own checkbox.
         panel = await self._panel()
-        modal = _AclUserModal(panel, "add")
-        modal.children[0]._values = [str(self.member.id)]
-        modal.children[1]._value = "maybe"
+        modal = _AclModal(panel, False, [], self.guild)
+        modal.enforce._value = False
+        modal._wildcard._value = True
+        modal._action_group._value = "allow"
         interaction = self._interaction()
         await modal.on_submit(interaction)
-        self.assertIn("❌", interaction.response.send_message.await_args.args[0])
-        self.assertEqual(await self.cache.acl_list_rules(1), [])
+        rules = await self.cache.acl_list_rules(1)
+        self.assertEqual(len(rules), 1)
+        self.assertTrue(rules[0]["wildcard"])
+        self.assertEqual(rules[0]["user_ids"], [])
+        self.assertEqual(rules[0]["action"], "allow")
 
-    async def test_list_button_shows_member_names(self):
+    async def test_acl_modal_enforce_checkbox_flips(self):
+        panel = await self._panel()
+        modal = _AclModal(panel, False, [], self.guild)
+        modal.enforce._value = True  # flip enforcement on
+        interaction = self._interaction()
+        await modal.on_submit(interaction)
+        self.assertTrue(await self.cache.acl_is_enforced(1))
+        self.assertIn("ON", interaction.response.send_message.await_args.args[0])
+
+    async def test_acl_modal_remove_rule_by_order(self):
         panel = await self._panel()
         await self.cache.acl_add_rule(1, [self.member.id], "allow", 99)
-        card = _AclCardView(panel, True)
-        btn = next(i for i in card.children if "List" in i.label)
+        rules = await self.cache.acl_list_rules(1)
+        modal = _AclModal(panel, False, rules, self.guild)
+        modal.enforce._value = False
+        modal._remove_select._values = [str(rules[0]["rule_order"])]
         interaction = self._interaction()
-        await btn.callback(interaction)
-        text = interaction.response.edit_message.await_args.kwargs["content"]
-        self.assertIn("Kpampus", text)
+        await modal.on_submit(interaction)
+        self.assertEqual(await self.cache.acl_list_rules(1), [])
+        self.assertIn("Removed", interaction.response.send_message.await_args.args[0])
+
+    async def test_acl_button_label_reflects_live_state(self):
+        panel = await self._panel()
+        await panel.refresh_acl_button()
+        self.assertIn("OFF", panel.acl_button.label)
+        self.assertIn("0 rules", panel.acl_button.label)
+        await self.cache.acl_set_enforced(1, True)
+        await self.cache.acl_add_rule(1, [self.member.id], "allow", 99)
+        await panel.refresh_acl_button()
+        self.assertIn("ON", panel.acl_button.label)
+        self.assertIn("1 rules", panel.acl_button.label)
 
 
 class GroupModalTests(unittest.IsolatedAsyncioTestCase):
@@ -392,9 +481,11 @@ class GroupModalTests(unittest.IsolatedAsyncioTestCase):
         modal = _GroupModal(self.cache, 1, 11, "GLM pricing ($/M tokens)",
                             ("glm_price_input", "glm_price_output",
                              "glm_price_cache"), {})
-        self.assertEqual([item.label for item in modal.children],
+        # Each field is a Label-wrapped Text Input; the Label carries the
+        # human-readable name.
+        self.assertEqual([item.text for item in modal.children],
                          ["Input $/M tokens", "Output $/M tokens",
-                          "Cache-read $/M tokens"])
+                           "Cache-read $/M tokens"])
 
     def test_modal_dispatches_via_on_submit(self):
         # discord.py's Modal dispatcher only calls on_submit; a `callback`
@@ -405,20 +496,20 @@ class GroupModalTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_partial_form_changes_only_filled_fields(self):
         modal = self._modal()
-        modal.children[0]._value = "2500"
+        modal._components["glm_max_output_tokens"]._value = "2500"
         interaction = mock_interaction()
         await modal.on_submit(interaction)
         self.assertEqual(await self.cache.get_setting(1, 11, "glm_max_output_tokens"), 2500)
         self.assertEqual(await self.cache.get_setting(1, 11, "glm_max_thinking_tokens"),
-                         SETTINGS_SPEC["glm_max_thinking_tokens"][0])
+                          SETTINGS_SPEC["glm_max_thinking_tokens"][0])
         msg = interaction.response.send_message.await_args.args[0]
         self.assertIn("glm_max_output_tokens", msg)
         self.assertNotIn("glm_max_thinking_tokens", msg)
 
     async def test_all_blank_is_noop(self):
         modal = self._modal()
-        for item in modal.children:
-            item._value = ""
+        for comp in modal._components.values():
+            comp._value = ""
         interaction = mock_interaction()
         await modal.on_submit(interaction)
         self.assertIn("Nothing changed", interaction.response.send_message.await_args.args[0])
@@ -426,28 +517,46 @@ class GroupModalTests(unittest.IsolatedAsyncioTestCase):
     async def test_reset_word_restores_default(self):
         await self.cache.set_setting(1, 11, "glm_max_output_tokens", "2500")
         modal = self._modal(fields=("glm_max_output_tokens",))
-        modal.children[0]._value = "default"
+        modal._components["glm_max_output_tokens"]._value = "default"
         interaction = mock_interaction()
         await modal.on_submit(interaction)
         self.assertEqual(await self.cache.get_setting(1, 11, "glm_max_output_tokens"),
-                         SETTINGS_SPEC["glm_max_output_tokens"][0])
+                          SETTINGS_SPEC["glm_max_output_tokens"][0])
 
     async def test_invalid_value_reports_error(self):
         modal = self._modal(fields=("glm_max_output_tokens",))
-        modal.children[0]._value = "abc"
+        modal._components["glm_max_output_tokens"]._value = "abc"
         interaction = mock_interaction()
         await modal.on_submit(interaction)
         msg = interaction.response.send_message.await_args.args[0]
         self.assertIn("❌", msg)
         self.assertEqual(await self.cache.get_setting(1, 11, "glm_max_output_tokens"),
-                         SETTINGS_SPEC["glm_max_output_tokens"][0])
+                          SETTINGS_SPEC["glm_max_output_tokens"][0])
 
     async def test_scope_server_wide_when_channel_id_none(self):
         modal = _GroupModal(self.cache, 1, None, "t", ("debug",), {})
-        modal.children[0]._value = "off"
+        # debug is a boolean -> Checkbox; unchecked means "off".
+        self.assertIsInstance(modal._components["debug"], discord.ui.Checkbox)
+        modal._components["debug"]._value = False
         interaction = mock_interaction()
         await modal.on_submit(interaction)
         self.assertEqual(await self.cache.get_setting(1, None, "debug"), "off")
+
+    async def test_boolean_settings_render_as_checkboxes(self):
+        # Owner adjustments #3/#4: glm_show_reasoning and context are booleans
+        # that moved into group modals; they render as Checkboxes, not text.
+        modal = _GroupModal(self.cache, 1, 11, "GLM agent loop",
+                            ("glm_show_reasoning",), {})
+        self.assertIsInstance(modal._components["glm_show_reasoning"],
+                              discord.ui.Checkbox)
+        modal = _GroupModal(self.cache, 1, 11, "GLM context window",
+                            ("context",), {})
+        self.assertIsInstance(modal._components["context"], discord.ui.Checkbox)
+        # A numeric setting is still a pre-filled Text Input, not a Checkbox.
+        modal = _GroupModal(self.cache, 1, 11, "t",
+                            ("glm_max_output_tokens",), {})
+        self.assertIsInstance(modal._components["glm_max_output_tokens"],
+                              discord.ui.TextInput)
 
 
 class SlashConfigCommandTests(unittest.IsolatedAsyncioTestCase):
