@@ -79,8 +79,10 @@ def render_acl_rules(rules, guild) -> str:
     """Render ACL rules as Discord markdown lines, one per rule.
 
     Shared by the !clai-acl list output and the /aiconfig ACL card so the two
-    surfaces can't drift. `rules` is the list acl_list_rules returns; unknown
-    user ids fall back to a placeholder since the member may not be cached.
+    surfaces can't drift. `rules` is the list acl_list_rules returns. Names
+    resolve live from the guild, and a user who isn't cached (or has left)
+    falls back to a mention, which Discord always resolves back to the real
+    user, so the list never shows a stale frozen name.
     """
     lines = []
     for rule in rules:
@@ -90,7 +92,7 @@ def render_acl_rules(rules, guild) -> str:
             names = []
             for uid in rule["user_ids"]:
                 user = guild.get_member(uid)
-                names.append(user.display_name if user else f"Unknown ({uid})")
+                names.append(user.display_name if user else f"<@{uid}>")
             target = ", ".join(f"**{n}**" for n in names)
         lines.append(f"#{rule['rule_order']}: {target} → {rule['action']}")
     return "\n".join(lines)
