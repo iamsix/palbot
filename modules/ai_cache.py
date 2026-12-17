@@ -140,8 +140,9 @@ ENUM_SETTINGS = {"glm_thinking_backend": ("off", "strata")}
 # Settings a user may override for themselves on top of the guild/channel
 # setting (issue #295: per-user light customization, e.g. opting out of
 # rolled-up channel history). Deliberately small — these are the knobs a
-# single user can meaningfully flip for their own AI commands.
-USER_OVERRIDABLE_SETTINGS = {"context"}
+# single user can meaningfully flip for their own AI commands: personal
+# preferences with no shared state and no cost shift.
+USER_OVERRIDABLE_SETTINGS = {"context", "glm_show_reasoning"}
 
 SETTINGS_HELP = {
     "enabled":            "Enable/disable !clai and !sclai in this channel (on/off)",

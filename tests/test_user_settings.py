@@ -93,6 +93,22 @@ class UserSettingsOverrideTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(err)
             await cache.close()
 
+    async def test_show_reasoning_is_user_overridable(self):
+        # glm_show_reasoning joined the whitelist so the /aiconfig user panel
+        # can expose it; confirm the cache accepts and layers it.
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AICache(os.path.join(tmp, "logs"))
+            self.assertIn("glm_show_reasoning", USER_OVERRIDABLE_SETTINGS)
+            ok, err = await cache.set_user_setting(1, 42, "glm_show_reasoning", "on")
+            self.assertTrue(ok)
+            self.assertIsNone(err)
+            eff = await cache.get_effective_settings(1, 11, 42)
+            self.assertEqual(eff["glm_show_reasoning"], "on")
+            # A user without the override keeps the channel/default value.
+            other = await cache.get_effective_settings(1, 11, 43)
+            self.assertEqual(other["glm_show_reasoning"], "off")
+            await cache.close()
+
 
 if __name__ == "__main__":
     unittest.main()
