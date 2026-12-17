@@ -567,9 +567,13 @@ class _AclModal(discord.ui.Modal):
             component=self._action_group))
         self._remove_select = None
         if rules:
+            # required=False: removing is optional. A modal select defaults to
+            # required=True, which would block submitting an add-only or
+            # enforce-only change until a rule is picked for removal.
             self._remove_select = discord.ui.Select(
                 custom_id="sel::acl_remove",
                 placeholder="Remove an existing rule…",
+                required=False,
                 options=[discord.SelectOption(
                     label=f"Rule #{r['rule_order']}",
                     value=str(r["rule_order"]),
