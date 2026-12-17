@@ -2316,8 +2316,9 @@ RULES:
                 # Restore mentions so users get pinged
                 output = self.context_gatherer.restore_mentions(ctx, response_text)
 
-                # Optionally include reasoning in output
-                show_reasoning = await self.ai_cache.get_setting(ctx.guild.id, ctx.channel.id, "glm_show_reasoning")
+                # Optionally include reasoning in output (honors the per-user
+                # override via the effective settings loaded above).
+                show_reasoning = settings.get("glm_show_reasoning", "off")
                 if str(show_reasoning).lower() in ("on", "true", "yes", "1"):
                     if reasoning_text.strip():
                         output += f"\n\n**Reasoning:** {reasoning_text}"
@@ -2453,7 +2454,7 @@ RULES:
 
                 output = self.context_gatherer.restore_mentions(ctx, response_text)
 
-                show_reasoning = await self.ai_cache.get_setting(ctx.guild.id, ctx.channel.id, "glm_show_reasoning")
+                show_reasoning = settings.get("glm_show_reasoning", "off")
                 if str(show_reasoning).lower() in ("on", "true", "yes", "1"):
                     if reasoning_text.strip():
                         output += f"\n\n**Reasoning:** {reasoning_text}"

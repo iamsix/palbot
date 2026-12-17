@@ -278,6 +278,31 @@ class GLMToolLoopTests(unittest.IsolatedAsyncioTestCase):
         await self.run_glm()
         self.cog.ai_cache.get_effective_settings.assert_awaited_with(1, 2, 3)
 
+    async def test_show_reasoning_follows_per_user_effective_settings(self):
+        # The reasoning block must follow the EFFECTIVE settings dict (which
+        # carries the user's per-user override), not a channel-level
+        # get_setting. Decouple the two: the effective dict says "on" while a
+        # bare get_setting would report "off". If the command regressed to a
+        # get_setting read, the block would be missing and this would fail.
+        self.settings["glm_show_reasoning"] = "on"
+
+        async def channel_level_setting(guild_id, channel_id, key):
+            if key == "glm_show_reasoning":
+                return "off"  # what a non-per-user read would see
+            return self.settings[key]
+
+        self.cog.ai_cache.get_setting = AsyncMock(side_effect=channel_level_setting)
+        self.cog.glm_provider.chat = AsyncMock(return_value={
+            "choices": [{"message": {"role": "assistant",
+                                     "content": "Final answer",
+                                     "reasoning_content": "Because."},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        })
+        await self.run_glm()
+        output = self.ctx.send.call_args.args[0]
+        self.assertIn("**Reasoning:**", output)
+
 
 class MycontextCommandTests(unittest.IsolatedAsyncioTestCase):
     """!mycontext: per-user context override command (issue #295)."""

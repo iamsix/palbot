@@ -13,9 +13,11 @@ from modules.ai_cache import AICache, SETTINGS_SPEC
 from modules.aiconfig import (AIConfig, _AclModal, _GROUPS, _GroupModal,
                               _HUMAN_LABELS, _PanelView, _ScopeButton,
                               _ToggleButton, _ToolsModal, _TOGGLES,
-                              _TOOL_SUMMARIES, _clip, _field_placeholder,
-                              _fmt_current, _glm_settings_autocomplete,
-                              _settings_autocomplete, _values_table)
+                              _TOOL_SUMMARIES, _UserPanelView, _UserResetButton,
+                              _UserToggleButton, _USER_TOGGLES, _clip,
+                              _field_placeholder, _fmt_current,
+                              _glm_settings_autocomplete, _settings_autocomplete,
+                              _values_table)
 from modules.copilot import _GLM_TOOLS
 
 
@@ -601,6 +603,126 @@ class SlashConfigCommandTests(unittest.IsolatedAsyncioTestCase):
                                    prefix="glm_")
         msg = interaction.response.send_message.await_args.args[0]
         self.assertIn("Usage:", msg)
+
+
+class UserPanelTests(unittest.IsolatedAsyncioTestCase):
+    """The non-admin /aiconfig panel (issue #295): per-user toggles that write
+    the user's own overrides and never touch the shared channel setting."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cache = AICache(os.path.join(self.tmp.name, "logs"))
+
+        async def _cleanup():
+            await self.cache.close()
+            self.tmp.cleanup()
+
+        self.addAsyncCleanup(_cleanup)
+
+    async def _user_panel(self, user_id=42):
+        effective = await self.cache.get_effective_settings(1, 11, user_id)
+        return _UserPanelView(self.cache, 1, 11, user_id, effective)
+
+    async def test_user_panel_is_components_v2(self):
+        panel = await self._user_panel()
+        self.assertTrue(panel.has_components_v2())
+        # A single container holding the toggles.
+        self.assertEqual(len(panel.children), 1)
+
+    async def test_user_toggle_writes_override_not_channel_setting(self):
+        panel = await self._user_panel()
+        toggle = next(i for i in panel.walk_children()
+                      if isinstance(i, _UserToggleButton) and i.key == "context")
+        interaction = mock_interaction()
+        await toggle.callback(interaction)
+        # The user's personal override flipped (context defaults on -> off)...
+        self.assertEqual(await self.cache.get_user_setting(1, 42, "context"), "off")
+        # ...and the shared channel setting is untouched.
+        self.assertEqual(await self.cache.get_setting(1, 11, "context"), "on")
+        interaction.response.edit_message.assert_awaited_once()
+
+    async def test_user_toggle_colour_reflects_effective_state(self):
+        panel = await self._user_panel()
+        toggle = next(i for i in panel.walk_children()
+                      if isinstance(i, _UserToggleButton) and i.key == "context")
+        # context defaults on -> green; after the flip the override is off -> grey.
+        self.assertEqual(toggle.style, discord.ButtonStyle.success)
+        await toggle.callback(mock_interaction())
+        self.assertEqual(toggle.style, discord.ButtonStyle.secondary)
+
+    async def test_user_reset_clears_overrides(self):
+        await self.cache.set_user_setting(1, 42, "context", "off")
+        await self.cache.set_user_setting(1, 42, "glm_show_reasoning", "on")
+        panel = await self._user_panel()
+        reset = next(i for i in panel.walk_children()
+                     if isinstance(i, _UserResetButton))
+        await reset.callback(mock_interaction())
+        self.assertIsNone(await self.cache.get_user_setting(1, 42, "context"))
+        self.assertIsNone(
+            await self.cache.get_user_setting(1, 42, "glm_show_reasoning"))
+        # The panel's colours refresh to the channel defaults: context on
+        # (green), show_reasoning off (grey).
+        toggles = {t.key: t for t in panel.toggles}
+        self.assertEqual(toggles["context"].style, discord.ButtonStyle.success)
+        self.assertEqual(toggles["glm_show_reasoning"].style,
+                         discord.ButtonStyle.secondary)
+
+    async def test_user_panel_toggles_match_user_overridable_settings(self):
+        # The panel must only expose settings the cache will actually accept
+        # as a per-user override.
+        from modules.ai_cache import USER_OVERRIDABLE_SETTINGS
+        self.assertEqual({k for k, _ in _USER_TOGGLES}, USER_OVERRIDABLE_SETTINGS)
+
+
+class AiconfigRoutingTests(unittest.IsolatedAsyncioTestCase):
+    """/aiconfig routes by role (issue #295): Bot Admin -> the admin panel,
+    an ACL'd non-admin -> the personal panel, anyone else -> the lockout."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cog = AIConfig.__new__(AIConfig)
+        self.cog.bot = Mock()
+        self.cog.ai_cache = AICache(os.path.join(self.tmp.name, "logs"))
+
+        async def _cleanup():
+            await self.cog.ai_cache.close()
+            self.tmp.cleanup()
+
+        self.addAsyncCleanup(_cleanup)
+
+    def _interaction(self, is_owner=False):
+        interaction = mock_interaction()
+        interaction.user = SimpleNamespace(id=42, roles=[])
+        # The shared mock_interaction leaves response.defer a plain Mock; the
+        # command awaits it, so give it an AsyncMock to assert on.
+        interaction.response.defer = AsyncMock()
+        interaction.response.is_done = Mock(return_value=False)
+        self.cog.bot.is_owner = AsyncMock(return_value=is_owner)
+        return interaction
+
+    async def test_bot_admin_gets_admin_panel(self):
+        interaction = self._interaction(is_owner=True)
+        await AIConfig.aiconfig.callback(self.cog, interaction)
+        interaction.response.defer.assert_awaited_once()
+        sent = interaction.followup.send.await_args.kwargs["view"]
+        self.assertIsInstance(sent, _PanelView)
+
+    async def test_acl_nonadmin_gets_user_panel(self):
+        self.cog.ai_cache.acl_check = AsyncMock(return_value=True)
+        interaction = self._interaction(is_owner=False)
+        await AIConfig.aiconfig.callback(self.cog, interaction)
+        interaction.response.defer.assert_awaited_once()
+        sent = interaction.followup.send.await_args.kwargs["view"]
+        self.assertIsInstance(sent, _UserPanelView)
+
+    async def test_no_access_gets_lockout(self):
+        self.cog.ai_cache.acl_check = AsyncMock(return_value=False)
+        interaction = self._interaction(is_owner=False)
+        await AIConfig.aiconfig.callback(self.cog, interaction)
+        interaction.response.send_message.assert_awaited_once()
+        msg = interaction.response.send_message.await_args.args[0]
+        self.assertIn("🔒", msg)
+        interaction.followup.send.assert_not_awaited()
 
 
 if __name__ == "__main__":

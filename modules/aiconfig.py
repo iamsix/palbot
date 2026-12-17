@@ -34,6 +34,15 @@ _TOGGLES = (
     ("debug", "Debug line"),
 )
 
+# Per-user toggles on the non-admin /aiconfig panel (issue #295). These are
+# the settings a single user may override for themselves; the panel writes
+# via set_user_setting, not set_setting, so nothing here touches the shared
+# channel/server config.
+_USER_TOGGLES = (
+    ("context", "Chat history"),
+    ("glm_show_reasoning", "Show reasoning"),
+)
+
 # Settings groups → grouped setting forms (opened by the panel's select).
 # Each group's fields become Label-wrapped modal fields, and Discord caps a
 # modal at 5 top-level components — so no group may exceed 5 fields. The GLM
@@ -691,6 +700,103 @@ class _PanelView(discord.ui.LayoutView):
         return None if self.server_scope else self.channel_id
 
 
+class _UserToggleButton(discord.ui.Button):
+    """Per-user on/off flip. State is encoded once — by colour: green = on,
+    grey = off. Tapping writes the user's OWN override via set_user_setting;
+    it never touches the shared channel/server setting."""
+
+    def __init__(self, panel, key, pretty):
+        super().__init__(label=pretty, style=self._style(panel, key),
+                         custom_id=f"aiconfig_user_toggle_{key}")
+        self.panel = panel
+        self.key = key
+        self.pretty = pretty
+
+    @staticmethod
+    def _is_on(panel, key):
+        default = SETTINGS_SPEC[key][0]
+        return str(panel.effective.get(key, default)).lower() in ("on", "true", "yes", "1")
+
+    @classmethod
+    def _style(cls, panel, key):
+        return (discord.ButtonStyle.success if cls._is_on(panel, key)
+                else discord.ButtonStyle.secondary)
+
+    def _refresh(self):
+        self.style = self._style(self.panel, self.key)
+
+    async def callback(self, interaction: discord.Interaction):
+        # Re-fetch so the flip is computed against the TRUE current state: the
+        # panel can live up to 600s and the channel setting or the user's own
+        # override (!mycontext, another panel, an admin) can change underneath.
+        self.panel.effective = await self.panel.cache.get_effective_settings(
+            self.panel.guild_id, self.panel.channel_id, self.panel.user_id)
+        new = "off" if self._is_on(self.panel, self.key) else "on"
+        ok, err = await self.panel.cache.set_user_setting(
+            self.panel.guild_id, self.panel.user_id, self.key, new)
+        if not ok:
+            await interaction.response.send_message(f"❌ {err}", ephemeral=True)
+            return
+        self.panel.effective[self.key] = new
+        self._refresh()
+        await interaction.response.edit_message(view=self.panel)
+
+
+class _UserResetButton(discord.ui.Button):
+    """Clear the user's personal overrides so they follow the channel setting
+    again."""
+
+    def __init__(self, panel):
+        super().__init__(label="Follow channel defaults",
+                         style=discord.ButtonStyle.secondary,
+                         custom_id="aiconfig_user_reset")
+        self.panel = panel
+
+    async def callback(self, interaction: discord.Interaction):
+        for key, _ in _USER_TOGGLES:
+            await self.panel.cache.clear_user_setting(
+                self.panel.guild_id, self.panel.user_id, key)
+        self.panel.effective = await self.panel.cache.get_effective_settings(
+            self.panel.guild_id, self.panel.channel_id, self.panel.user_id)
+        for toggle in self.panel.toggles:
+            toggle._refresh()
+        await interaction.response.edit_message(view=self.panel)
+
+
+class _UserPanelView(discord.ui.LayoutView):
+    """The non-admin /aiconfig panel: two personal toggles plus a reset.
+
+    Every write goes through set_user_setting / clear_user_setting, so nothing
+    here ever mutates the shared channel or server settings (issue #295)."""
+
+    def __init__(self, cache, guild_id, channel_id, user_id, effective):
+        super().__init__(timeout=600)
+        self.cache = cache
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        self.user_id = user_id
+        self.effective = effective
+        self.message = None
+        self.toggles = []
+        self._build()
+
+    def _build(self):
+        controls = discord.ui.ActionRow()
+        for key, pretty in _USER_TOGGLES:
+            toggle = _UserToggleButton(self, key, pretty)
+            self.toggles.append(toggle)
+            controls.add_item(toggle)
+        controls.add_item(_UserResetButton(self))
+        container = discord.ui.Container(
+            discord.ui.TextDisplay("Your AI settings (all channels)"),
+            discord.ui.TextDisplay(
+                "Green = on · grey = off · tap to flip YOUR personal setting. "
+                "These only apply to you."),
+            controls,
+            accent_color=_ACCENT_IDENTITY)
+        self.add_item(container)
+
+
 def _make_settings_autocomplete(prefix=""):
     async def _autocomplete(interaction: discord.Interaction, current: str):
         return [app_commands.Choice(name=k, value=k)
@@ -720,18 +826,44 @@ class AIConfig(commands.Cog):
     @app_commands.command(name="aiconfig", description="Open the AI settings panel")
     @app_commands.guild_only()
     async def aiconfig(self, interaction: discord.Interaction):
-        if not await self._gate(interaction):
-            return
-        settings = await self.ai_cache.get_all_settings(interaction.guild.id,
-                                                        interaction.channel.id)
-        view = _PanelView(self.ai_cache, interaction.guild.id,
-                          interaction.channel.id, settings)
-        await view.refresh_acl_button()
-        # response.send_message returns an InteractionCallbackResponse (no
-        # .edit), so defer and send via followup to hold a real Message we
-        # can re-render in place after a modal submit.
-        await interaction.response.defer(ephemeral=True)
-        view.message = await interaction.followup.send(view=view, ephemeral=True)
+        try:
+            if await _is_bot_admin(self.bot, interaction.user):
+                settings = await self.ai_cache.get_all_settings(interaction.guild.id,
+                                                                interaction.channel.id)
+                view = _PanelView(self.ai_cache, interaction.guild.id,
+                                  interaction.channel.id, settings)
+                await view.refresh_acl_button()
+                # response.send_message returns an InteractionCallbackResponse (no
+                # .edit), so defer and send via followup to hold a real Message we
+                # can re-render in place after a modal submit.
+                await interaction.response.defer(ephemeral=True)
+                view.message = await interaction.followup.send(view=view, ephemeral=True)
+                return
+            # Non-admin: a personal panel of the settings they may override for
+            # themselves. Gated on the server ACL (the first check the AI commands
+            # run), not the channel's on/off toggle — the panel is harmless even
+            # where AI is toggled off. No access, no panel.
+            if not await self.ai_cache.acl_check(interaction.guild.id, interaction.user.id):
+                await interaction.response.send_message(
+                    "🔒 You don't have access to AI commands. Ask a Bot Admin to run "
+                    "`!clai-acl add <your-mention> allow`.", ephemeral=True)
+                return
+            effective = await self.ai_cache.get_effective_settings(
+                interaction.guild.id, interaction.channel.id, interaction.user.id)
+            view = _UserPanelView(self.ai_cache, interaction.guild.id,
+                                  interaction.channel.id, interaction.user.id, effective)
+            await interaction.response.defer(ephemeral=True)
+            view.message = await interaction.followup.send(view=view, ephemeral=True)
+        except Exception:
+            # Never leave the interaction unacknowledged ("The application did
+            # not respond"); fall back to a plain error message.
+            self.bot.logger.exception("aiconfig panel failed")
+            if interaction.response.is_done():
+                await interaction.followup.send(
+                    "❌ Something went wrong opening the panel.", ephemeral=True)
+            else:
+                await interaction.response.send_message(
+                    "❌ Something went wrong opening the panel.", ephemeral=True)
 
     async def _run_config(self, interaction: discord.Interaction, key, value,
                           title, prefix=""):
