@@ -189,3 +189,10 @@ async def submit_bug_report(token: str, title: str, error: str,
             return f"Error: {result}"
     except (aiohttp.ClientError, TimeoutError) as e:
         return f"Error: could not reach the GitHub API: {e}"
+
+
+# Dummy setup since this is a helper module, not a cog. palbot.py auto-loads
+# every module in modules/ as an extension and load_extension requires a
+# setup function, so without this the loader records a failure on every start.
+async def setup(bot):
+    pass
