@@ -14,10 +14,12 @@ from modules.aiconfig import (AIConfig, _AclModal, _BackToAdminButton, _GROUPS,
                               _GroupModal, _HUMAN_LABELS, _MySettingsButton,
                               _PanelView, _ScopeButton, _ToggleButton,
                               _ToolsModal, _TOGGLES, _TOOL_SUMMARIES,
-                              _UserPanelView, _UserResetButton, _UserToggleButton,
-                              _USER_TOGGLES, _clip, _field_placeholder,
-                              _fmt_current, _glm_settings_autocomplete,
-                              _settings_autocomplete, _values_table)
+                              _UserPanelView, _UserResetButton,
+                              _UserToggleButton, _UserToolsButton,
+                              _UserToolsModal, _USER_TOGGLES, _clip,
+                              _field_placeholder, _fmt_current,
+                              _glm_settings_autocomplete, _settings_autocomplete,
+                              _values_table)
 from modules.copilot import _GLM_TOOLS
 
 
@@ -667,11 +669,15 @@ class UserPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(toggles["glm_show_reasoning"].style,
                          discord.ButtonStyle.secondary)
 
-    async def test_user_panel_toggles_match_user_overridable_settings(self):
-        # The panel must only expose settings the cache will actually accept
-        # as a per-user override.
+    async def test_panel_covers_all_user_overridable_settings(self):
+        # The personal panel must expose every setting the cache will accept
+        # as a per-user override: the two toggles plus the tools modal (which
+        # owns glm_tools_enabled / glm_tools_disabled).
         from modules.ai_cache import USER_OVERRIDABLE_SETTINGS
-        self.assertEqual({k for k, _ in _USER_TOGGLES}, USER_OVERRIDABLE_SETTINGS)
+        toggle_keys = {k for k, _ in _USER_TOGGLES}
+        self.assertEqual(toggle_keys | {"glm_tools_enabled",
+                                        "glm_tools_disabled"},
+                         USER_OVERRIDABLE_SETTINGS)
 
     async def test_admin_my_settings_button_opens_personal_panel(self):
         # A Bot Admin can flip to their own per-user view to test it (#295).
@@ -702,6 +708,48 @@ class UserPanelTests(unittest.IsolatedAsyncioTestCase):
         backs = [i for i in panel.walk_children()
                  if isinstance(i, _BackToAdminButton)]
         self.assertEqual(backs, [])
+
+    async def test_user_tools_button_opens_tools_modal(self):
+        effective = await self.cache.get_effective_settings(1, 11, 42)
+        panel = _UserPanelView(self.cache, 1, 11, 42, effective)
+        tools_btn = next(i for i in panel.walk_children()
+                         if isinstance(i, _UserToolsButton))
+        interaction = mock_interaction()
+        await tools_btn.callback(interaction)
+        interaction.response.send_modal.assert_awaited_once()
+        modal = interaction.response.send_modal.await_args.args[0]
+        self.assertIsInstance(modal, _UserToolsModal)
+
+    async def test_user_tools_modal_covers_all_tools_plus_master(self):
+        effective = await self.cache.get_effective_settings(1, 11, 42)
+        panel = _UserPanelView(self.cache, 1, 11, 42, effective)
+        modal = _UserToolsModal(panel)
+        cbs = [i for i in modal.walk_children()
+               if isinstance(i, discord.ui.Checkbox)]
+        self.assertEqual([c.custom_id for c in cbs],
+                         ["cb::user_glm_tools_enabled"])
+        covered = set()
+        for g in modal._groups:
+            covered.update(o.value for o in g._underlying.options)
+        self.assertEqual(covered, {t["function"]["name"] for t in _GLM_TOOLS})
+
+    async def test_user_tools_modal_submit_writes_user_override_not_channel(self):
+        effective = await self.cache.get_effective_settings(1, 11, 42)
+        panel = _UserPanelView(self.cache, 1, 11, 42, effective)
+        modal = _UserToolsModal(panel)
+        # Keep every tool enabled except the two history tools.
+        for g in modal._groups:
+            g._values = [o.value for o in g._underlying.options
+                         if o.value not in ("search_history",
+                                            "query_message_log")]
+        await modal.on_submit(mock_interaction())
+        # The user's personal override now disables the history tools...
+        self.assertEqual(
+            await self.cache.get_user_setting(1, 42, "glm_tools_disabled"),
+            "query_message_log,search_history")
+        # ...and the shared channel setting is untouched.
+        self.assertEqual(
+            await self.cache.get_setting(1, 11, "glm_tools_disabled"), "")
 
 
 class AiconfigRoutingTests(unittest.IsolatedAsyncioTestCase):
