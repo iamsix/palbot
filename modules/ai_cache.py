@@ -141,8 +141,10 @@ ENUM_SETTINGS = {"glm_thinking_backend": ("off", "strata")}
 # setting (issue #295: per-user light customization, e.g. opting out of
 # rolled-up channel history). Deliberately small — these are the knobs a
 # single user can meaningfully flip for their own AI commands: personal
-# preferences with no shared state and no cost shift.
-USER_OVERRIDABLE_SETTINGS = {"context", "glm_show_reasoning"}
+# preferences with no shared state, plus which GLM tools the model may call
+# (so the history tools can't re-inject the context a user opted out of).
+USER_OVERRIDABLE_SETTINGS = {"context", "glm_show_reasoning",
+                             "glm_tools_enabled", "glm_tools_disabled"}
 
 SETTINGS_HELP = {
     "enabled":            "Enable/disable !clai and !sclai in this channel (on/off)",

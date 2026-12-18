@@ -807,6 +807,84 @@ class _BackToAdminButton(discord.ui.Button):
         await interaction.response.edit_message(view=admin_panel)
 
 
+class _UserToolsModal(discord.ui.Modal):
+    """The per-user GLM tools form: the master enable plus every tool as a
+    checkbox, pre-checked from the user's effective state. One submit writes
+    the user's personal glm_tools_enabled / glm_tools_disabled overrides —
+    never the shared channel settings (issue #295)."""
+
+    def __init__(self, panel):
+        super().__init__(title="Your tools")
+        self.panel = panel
+        disabled = _glm_disabled_tools(panel.effective)
+        names = _tool_names()
+        half = (len(names) + 1) // 2
+        self._groups = []
+        enabled = discord.ui.Checkbox(
+            custom_id="cb::user_glm_tools_enabled",
+            default=str(panel.effective.get("glm_tools_enabled", "on")).lower()
+            in ("on", "true", "yes", "1"))
+        self.add_item(discord.ui.Label(text="Tools enabled",
+                                       description="Master switch for your tool calls",
+                                       component=enabled))
+        self._enabled = enabled
+        for idx, part in enumerate((names[:half], names[half:])):
+            group = discord.ui.CheckboxGroup(
+                custom_id=f"cbg::user_glm_tools_{idx}",
+                required=False,
+                min_values=0, max_values=len(part),
+                options=[discord.CheckboxGroupOption(
+                    label=name,
+                    description=_clip(_TOOL_SUMMARIES.get(name, ""), 100),
+                    default=(name not in disabled))
+                    for name in part])
+            self._groups.append(group)
+            self.add_item(discord.ui.Label(
+                text="Tools — checked = enabled",
+                description="Unchecked tools are hidden from the model for you",
+                component=group))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        checked = set()
+        for group in self._groups:
+            checked.update(group.values)
+        names = _tool_names()
+        disabled = sorted(set(names) - checked)
+        new_value = ",".join(disabled)
+        ok, err = await self.panel.cache.set_user_setting(
+            self.panel.guild_id, self.panel.user_id,
+            "glm_tools_disabled", new_value)
+        if not ok:
+            await interaction.response.send_message(f"❌ {err}", ephemeral=True)
+            return
+        self.panel.effective["glm_tools_disabled"] = new_value
+        enabled_new = "on" if self._enabled.value else "off"
+        ok2, err2 = await self.panel.cache.set_user_setting(
+            self.panel.guild_id, self.panel.user_id,
+            "glm_tools_enabled", enabled_new)
+        if ok2:
+            self.panel.effective["glm_tools_enabled"] = enabled_new
+        n_enabled = len(names) - len(disabled)
+        lines = [f"✅ Your tools: {n_enabled}/{len(names)} enabled"
+                 f" (master {enabled_new})"]
+        if not ok2:
+            lines.append(f"❌ `glm_tools_enabled`: {err2}")
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+
+class _UserToolsButton(discord.ui.Button):
+    """Opens the per-user tools form from the personal settings panel."""
+
+    def __init__(self, panel):
+        super().__init__(label="Tools…",
+                         style=discord.ButtonStyle.secondary,
+                         custom_id="aiconfig_user_tools")
+        self.panel = panel
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(_UserToolsModal(self.panel))
+
+
 class _UserPanelView(discord.ui.LayoutView):
     """The non-admin /aiconfig panel: two personal toggles plus a reset.
 
@@ -827,21 +905,23 @@ class _UserPanelView(discord.ui.LayoutView):
         self._build()
 
     def _build(self):
-        controls = discord.ui.ActionRow()
+        toggles_row = discord.ui.ActionRow()
         for key, pretty in _USER_TOGGLES:
             toggle = _UserToggleButton(self, key, pretty)
             self.toggles.append(toggle)
-            controls.add_item(toggle)
-        controls.add_item(_UserResetButton(self))
+            toggles_row.add_item(toggle)
+        actions_row = discord.ui.ActionRow(_UserResetButton(self),
+                                           _UserToolsButton(self))
         if self.is_admin:
             # An admin opened this from the admin panel; offer the way back.
-            controls.add_item(_BackToAdminButton(self))
+            actions_row.add_item(_BackToAdminButton(self))
         container = discord.ui.Container(
             discord.ui.TextDisplay("Your AI settings (all channels)"),
             discord.ui.TextDisplay(
                 "Green = on · grey = off · tap to flip YOUR personal setting. "
                 "These only apply to you."),
-            controls,
+            toggles_row,
+            actions_row,
             accent_color=_ACCENT_IDENTITY)
         self.add_item(container)
 
