@@ -613,12 +613,19 @@ def _glm_get_bot_logs(args: dict, debug_parts: list, show_debug: bool) -> str:
             f"{matched}]\n{text}")
 
 
+# read_source is for the bot's own source code, so it only reads files that
+# look like source. .py is the only source type this (Python) bot has; this
+# tuple is the single place to widen that if the bot ever grows other source.
+_SOURCE_EXTENSIONS = (".py",)
+
+
 def _glm_read_source(args: dict, debug_parts: list, show_debug: bool) -> str:
     """read_source tool handler: read a file from the bot's own source.
 
     Lets the model confirm a bug still exists in the current source before
     filing an issue. Paths are relative to the repo root (the bot's cwd);
-    traversal outside it is refused, and the result is size-capped.
+    traversal outside it is refused, only source-file types are readable,
+    and the result is size-capped.
     """
     path = str(args.get("path") or "").strip()
     if not path:
@@ -635,6 +642,24 @@ def _glm_read_source(args: dict, debug_parts: list, show_debug: bool) -> str:
         if show_debug:
             debug_parts.append("tool=read_source:outside_repo")
         return "Error: path must stay inside the bot's repo."
+    # Only source-file types are readable. This is what keeps the runtime
+    # data out for good: logfiles/ai_cache.db (the API keys), the guild
+    # .sqlite archives, and debug.log are all non-source types, so they
+    # can't reach the model's context wherever they live.
+    if os.path.splitext(target)[1].lower() not in _SOURCE_EXTENSIONS:
+        if show_debug:
+            debug_parts.append("tool=read_source:not_source_type")
+        return ("Error: read_source only reads source files ("
+                + "/".join(_SOURCE_EXTENSIONS) + f"); '{path}' is not one.")
+    # config/ is the one place a .py file is NOT safe to read: the real
+    # config.py (gitignored, unlike the committed .example) holds the
+    # Discord token and the API keys in plaintext.
+    config_dir = os.path.realpath(os.path.join(root, "config"))
+    if target == config_dir or target.startswith(config_dir + os.sep):
+        if show_debug:
+            debug_parts.append("tool=read_source:config_denied")
+        return ("Error: config/ is off-limits to read_source "
+                "(it holds the bot's secrets).")
     if show_debug:
         debug_parts.append(f'tool=read_source:"{path[:60]}"')
     if not os.path.isfile(target):

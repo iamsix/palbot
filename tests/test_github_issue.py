@@ -309,6 +309,38 @@ class ReadSourceTests(unittest.TestCase):
         self.assertIn("Error", out)
         self.assertIn("inside the bot's repo", out)
 
+    def test_rejects_non_source_extension(self):
+        # logfiles/ai_cache.db holds the API keys as plaintext SQLite pages.
+        # A .db file is not a source type, so read_source refuses it whatever
+        # directory it lives in.
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "logfiles"))
+            with open(os.path.join(tmp, "logfiles", "ai_cache.db"), "wb") as f:
+                f.write(b"secret-token-123")
+            with patch.object(os, "getcwd", return_value=tmp):
+                out = copilot._glm_read_source(
+                    {"path": "logfiles/ai_cache.db"}, [], False)
+        self.assertIn("Error", out)
+        self.assertIn("logfiles/ai_cache.db", out)
+        # The secret bytes must never reach the model's context.
+        self.assertNotIn("secret-token-123", out)
+
+    def test_rejects_config_dir(self):
+        # config/config.py IS a .py file, but it is the gitignored real
+        # config holding the Discord token + API keys, so the whole config/
+        # dir is off-limits even though .py is a source type.
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "config"))
+            with open(os.path.join(tmp, "config", "config.py"), "w",
+                      encoding="utf-8") as f:
+                f.write("token = 'secret-token-123'\n")
+            with patch.object(os, "getcwd", return_value=tmp):
+                out = copilot._glm_read_source(
+                    {"path": "config/config.py"}, [], False)
+        self.assertIn("Error", out)
+        self.assertIn("config/", out)
+        self.assertNotIn("secret-token-123", out)
+
     def test_missing_file_reports_gracefully(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(os, "getcwd", return_value=tmp):
