@@ -9,9 +9,12 @@ import os
 import platform
 import re
 import regex
+import socket
 import time
 from datetime import datetime, timezone
+from urllib.parse import urljoin
 from bs4 import BeautifulSoup
+from curl_cffi import CurlOpt
 from curl_cffi.requests import AsyncSession as CurlAsyncSession
 from discord.ext import commands
 from discord.http import Route
@@ -670,6 +673,57 @@ def _glm_get_bot_logs(args: dict, debug_parts: list, show_debug: bool) -> str:
 # look like source. .py is the only source type this (Python) bot has; this
 # tuple is the single place to widen that if the bot ever grows other source.
 _SOURCE_EXTENSIONS = (".py",)
+
+
+class SSRFBlockedError(Exception):
+    """Raised when the fetch SSRF guard refuses a URL: it is internal, or it
+    resolves to a private / loopback / link-local / metadata address."""
+
+
+def _ssrf_resolve_pin(url: str) -> tuple[str, int, str]:
+    """Validate `url` with ssrfguard and return (host, port, ip) to pin to.
+
+    ssrfguard resolves the hostname once and checks every returned address
+    against its denied-network table (private, loopback, link-local, the cloud
+    metadata range, ...). Handing the validated address back lets the caller
+    pin the HTTP client to it, so a DNS record that changes between validation
+    and connect can't re-point the request at an internal host. Raises
+    SSRFBlockedError when the URL or any resolved address is refused.
+    """
+    from ssrfguard import Policy, resolve, SSRFGuardError
+    pol = Policy()
+    try:
+        target = pol.check_url(url)
+        # libcurl parses hex/octal/decimal IP forms (0x7f000001, 0177.0.0.1,
+        # 2130706433) as numbers, but ssrfguard's check_url only treats a
+        # canonical dotted-quad or IPv6 literal as an address -- it passes the
+        # hex forms through as hostnames to DNS-resolve. That divergence would
+        # desync the RESOLVE pin key from the host libcurl actually connects to
+        # and silently drop the pin, so reject any host that is numeric but not
+        # already canonical. (check_url already rejects the decimal/octal/short
+        # forms; this closes the hex gap.)
+        host = target.host
+        if ":" not in host:  # IPv6 literals are bracketed downstream, not here
+            try:
+                canonical = socket.inet_ntoa(socket.inet_aton(host))
+            except OSError:
+                canonical = None  # not a numeric IPv4 form (a real hostname)
+            if canonical is not None and canonical != host:
+                raise SSRFBlockedError(f"non-canonical numeric host {host!r}")
+        addresses = resolve(target, policy=pol)
+    except (SSRFGuardError, OSError) as e:
+        # SSRFGuardError: internal/blocked address or bad scheme/port.
+        # OSError (gaierror): the hostname did not resolve. Both mean "this
+        # URL can't be proven public", so fail closed rather than letting a
+        # raw socket error escape the tool loop.
+        raise SSRFBlockedError(str(e)) from e
+    if not addresses:
+        raise SSRFBlockedError(f"no resolvable address for {url}")
+    # Prefer a dotted-quad answer: the CURLOPT_RESOLVE pin is unambiguous with
+    # an IPv4 address, and IPv4 is the common case inside a container.
+    pinned = next((a for a in addresses if a.family.name == "AF_INET"),
+                  addresses[0])
+    return pinned.hostname, pinned.port, str(pinned.ip)
 
 
 def _glm_read_source(args: dict, debug_parts: list, show_debug: bool) -> str:
@@ -1346,26 +1400,53 @@ class Copilot(commands.Cog):
     async def fetch_page_text(self, url: str, max_chars: int = 4000) -> str:
         """Fetch a URL and extract readable text content.
 
-        Tries curl_cffi with Chrome impersonation first — many origins 403
-        plain aiohttp even with browser-like headers (TLS fingerprinting).
-        Falls back to the shared aiohttp session helper.
+        Every hop is pinned to a public IP that ssrfguard has validated, so
+        the request can't be pointed at a private / loopback / link-local /
+        metadata address, and a DNS record that changes between validation
+        and connect can't re-point it either. Redirects are followed by hand
+        and each target re-validated, so a redirect can't smuggle the fetch
+        to an internal host. Uses curl_cffi with Chrome impersonation: many
+        origins 403 plain aiohttp even with browser-like headers (TLS
+        fingerprinting), and the pin only exists on this path, so there is no
+        unpinned fallback to rebound around.
         """
-        try:
-            async with CurlAsyncSession() as session:
-                resp = await session.get(url, impersonate="chrome", timeout=15)
-                if resp.status_code == 200 and resp.text:
-                    return self._extract_readable_text(
-                        BeautifulSoup(resp.text, 'lxml'), max_chars)
-        except Exception as e:
-            self.bot.logger.debug(f"curl_cffi fetch failed for {url}: {e}")
-        try:
-            page = await self.bot.utils.bs_from_url(self.bot, url)
-            if not page:
-                return ""
-            return self._extract_readable_text(page, max_chars)
-        except Exception as e:
-            self.bot.logger.debug(f"Failed to fetch {url}: {e}")
-            return ""
+        current = url
+        for _hop in range(self.GLM_FETCH_MAX_REDIRECTS + 1):
+            # Raises SSRFBlockedError if this hop (or its resolved address)
+            # is internal; the callers turn that into a tool error. Run the
+            # synchronous resolver off the event loop: a slow or black-holed
+            # authoritative server would otherwise stall the whole bot (and
+            # with it the Discord heartbeat) for the length of the lookup.
+            host, port, ip = await asyncio.to_thread(_ssrf_resolve_pin, current)
+            # A literal IPv6 host carries colons, which would confuse curl's
+            # "host:port:address" RESOLVE parser (error 49); bracket it so the
+            # entry parses. Domain hosts and IPv4 never contain colons. The
+            # address is bracketed too: the documented CURLOPT_RESOLVE form for
+            # an IPv6 literal, and safer against a future libcurl that tightens
+            # parsing. (The pin only binds when curl connects directly -- if the
+            # bot process ever runs with HTTP(S)_PROXY set, the proxy resolves
+            # the host and the pin is bypassed; the Docker image sets no proxy.)
+            resolve_host = f"[{host}]" if ":" in host else host
+            resolve_ip = f"[{ip}]" if ":" in ip else ip
+            try:
+                async with CurlAsyncSession(
+                        curl_options={CurlOpt.RESOLVE: [f"{resolve_host}:{port}:{resolve_ip}"]}) as session:
+                    resp = await session.get(current, impersonate="chrome",
+                                             timeout=15, allow_redirects=False)
+            except Exception as e:
+                self.bot.logger.debug(f"curl_cffi fetch failed for {current}: {e}")
+                break
+            if resp.status_code in (301, 302, 303, 307, 308):
+                nxt = resp.headers.get("location")
+                if not nxt:
+                    break
+                current = urljoin(current, nxt)
+                continue
+            if resp.status_code == 200 and resp.text:
+                return self._extract_readable_text(
+                    BeautifulSoup(resp.text, 'lxml'), max_chars)
+            break
+        return ""
 
     async def _web_search(self, ctx, query: str, settings: dict, debug_parts: list,
                            show_debug: bool, search_max_tokens: int = None) -> str:
@@ -1405,7 +1486,14 @@ class Copilot(commands.Cog):
                 title = result.get('title', '')
                 link = result.get('link', '')
                 snippet = result.get('snippet', '').replace('\n', ' ')
-                page_text = await self.fetch_page_text(link, max_chars=3000)
+                try:
+                    page_text = await self.fetch_page_text(link, max_chars=3000)
+                except Exception:
+                    # SSRF refusal, a network failure, or a parse error on this
+                    # one link -- fall back to the snippet. Without this, a
+                    # single bad result would propagate through asyncio.gather
+                    # and blank the entire search.
+                    page_text = ""
                 if page_text:
                     return f"[Source {i+1}] {title}\nURL: {link}\nContent: {page_text}"
                 else:
@@ -1645,6 +1733,10 @@ RULES:
     # the cap keeps one page from dominating a huge one.
     GLM_FETCH_MIN_CHARS = 1000
     GLM_FETCH_MAX_CHARS = 60000
+    # Cap on manual redirect-follows in fetch_page_text. Each hop is
+    # re-validated by the SSRF guard, so a redirect chain can't sneak past
+    # it; this bound just stops an infinite redirect loop.
+    GLM_FETCH_MAX_REDIRECTS = 5
     # Per-row REGEXP timeout: the progress handler can't interrupt inside a
     # UDF call, so a catastrophic-backtracking pattern gets its own bound.
     GLM_REGEX_TIMEOUT_S = 0.1
@@ -2193,7 +2285,12 @@ RULES:
                 shown = url if len(url) <= 60 else url[:57] + "..."
                 debug_parts.append(f'tool=fetch_url:"{shown}"')
             room = await self._glm_fetch_room(payload, settings) if payload else 6000
-            text = await self.fetch_page_text(url, max_chars=room)
+            try:
+                text = await self.fetch_page_text(url, max_chars=room)
+            except SSRFBlockedError as e:
+                if show_debug:
+                    debug_parts.append("tool=fetch_url:ssrf_blocked")
+                return f"Error: the SSRF guard blocked this URL ({e})."
             return text or f"Error: could not fetch {url} (empty or non-200 response)."
         if name == "search_history":
             return await self._glm_search_history(ctx, args, debug_parts, show_debug)
