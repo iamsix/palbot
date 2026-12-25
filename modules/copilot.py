@@ -42,7 +42,60 @@ async def _check_bot_admin(ctx) -> bool:
     """Inline check: bot owner OR has the Bot Admin role."""
     if await ctx.bot.is_owner(ctx.author):
         return True
-    return any(role.name == BOT_ADMIN_ROLE for role in ctx.author.roles)
+    # A DM author is a bare discord.User with no .roles (roles live on guild
+    # members), so only the owner check can pass there.
+    roles = getattr(ctx.author, "roles", None)
+    if not roles:
+        return False
+    return any(role.name == BOT_ADMIN_ROLE for role in roles)
+
+
+class _ChannelProxy:
+    """Presents a guild channel's id (for settings + history lookup) while
+    routing the typing indicator to the DM, so a DM interaction doesn't make
+    the bot appear to be typing in the server."""
+    __slots__ = ("_guild_channel", "_dm_channel")
+
+    def __init__(self, guild_channel, dm_channel):
+        self._guild_channel = guild_channel
+        self._dm_channel = dm_channel
+
+    @property
+    def id(self):
+        return self._guild_channel.id
+
+    def typing(self):
+        return self._dm_channel.typing()
+
+    def __getattr__(self, name):
+        return getattr(self._guild_channel, name)
+
+
+class _DMContextShim:
+    """Wraps a DM context so the AI commands run as if invoked in the bot's
+    single guild. .guild and .channel resolve to that guild and a representative
+    channel (settings, ACL, and history all key off them); everything else
+    (author, bot, send, reply, message, ...) still targets the DM, so the reply
+    is delivered privately."""
+
+    def __init__(self, dm_ctx, guild, channel):
+        self._dm = dm_ctx
+        self.guild = guild
+        self._channel = channel
+        self._dm_channel = dm_ctx.channel
+        self._channel_proxy = None
+
+    @property
+    def channel(self):
+        if self._channel_proxy is None:
+            if self._channel is not None:
+                self._channel_proxy = _ChannelProxy(self._channel, self._dm_channel)
+            else:
+                self._channel_proxy = self._dm_channel
+        return self._channel_proxy
+
+    def __getattr__(self, name):
+        return getattr(self._dm, name)
 
 
 async def resolve_ai_member(guild, query: str):
@@ -1040,6 +1093,44 @@ class Copilot(commands.Cog):
         # so toggling images on/off can't invalidate the cached prompt prefix.
         return self._build_user_content(ask, images, trailing_hint=_IMAGE_HINT if images else None), system_prompt, total
 
+    async def _ai_context(self, ctx):
+        """Return a context the AI commands can safely use.
+
+        In a server this is just ctx. In a DM the bot has no guild, so resolve
+        its single guild plus a representative text channel and wrap ctx in a
+        shim: settings/ACL/history resolve against that guild, while the reply
+        still goes to the DM. Returns None only if the bot is in no server.
+        """
+        if ctx.guild is not None:
+            return ctx
+        guilds = list(self.bot.guilds)
+        if not guilds:
+            return None
+        channel = await self._dm_context_channel(guilds[0])
+        return _DMContextShim(ctx, guilds[0], channel)
+
+    async def _dm_context_channel(self, guild):
+        """Pick a representative text channel for DM context: the most recently
+        active one the Logger has recorded, else the first channel the bot can
+        read history from. None if neither is available."""
+        try:
+            if "Logger" in self.bot.cogs:
+                db = await self.bot.cogs["Logger"].get_db(guild)
+                cur = await db.execute(
+                    "SELECT channel_id FROM messages ORDER BY snowflake DESC LIMIT 1")
+                row = await cur.fetchone()
+                if row is not None:
+                    ch = self.bot.get_channel(int(row[0]))
+                    if ch is not None:
+                        return ch
+        except Exception:
+            pass
+        me = guild.me
+        for ch in getattr(guild, "text_channels", []):
+            if me is not None and ch.permissions_for(me).read_message_history:
+                return ch
+        return None
+
     async def _ai_access_gate(self, ctx, toggle_key: str) -> bool:
         """Shared gate for the AI commands (!clai/!sclai/!glm/!sglm).
 
@@ -1110,6 +1201,12 @@ class Copilot(commands.Cog):
     @commands.command()
     async def clai(self, ctx, *, ask: str):
         """Ask Claude Opus 4.5 via GitHub Copilot API (with compacted channel + user context)"""
+        _ai_ctx = await self._ai_context(ctx)
+        if _ai_ctx is None:
+            await ctx.send("❌ I'm not in any server right now, so I can't "
+                          "pull context for this.")
+            return
+        ctx = _ai_ctx
         if not await self._ai_access_gate(ctx, "enabled"):
             return
 
@@ -1350,6 +1447,12 @@ class Copilot(commands.Cog):
     @commands.command()
     async def sclai(self, ctx, *, ask: str):
         """Ask Claude Opus 4.5 with web search + compacted channel context for current events"""
+        _ai_ctx = await self._ai_context(ctx)
+        if _ai_ctx is None:
+            await ctx.send("❌ I'm not in any server right now, so I can't "
+                          "pull context for this.")
+            return
+        ctx = _ai_ctx
         if not await self._ai_access_gate(ctx, "enabled"):
             return
 
@@ -2226,6 +2329,12 @@ RULES:
     @commands.command()
     async def glm(self, ctx, *, ask: str):
         """Ask GLM with chat context and images (controlled by context/image_lookback)"""
+        _ai_ctx = await self._ai_context(ctx)
+        if _ai_ctx is None:
+            await ctx.send("❌ I'm not in any server right now, so I can't "
+                          "pull context for this.")
+            return
+        ctx = _ai_ctx
         if not await self._ai_access_gate(ctx, "glm_enabled"):
             return
         try:
@@ -2372,6 +2481,12 @@ RULES:
     @commands.command()
     async def sglm(self, ctx, *, ask: str):
         """Ask GLM with web search, chat context and images (context/image_lookback)"""
+        _ai_ctx = await self._ai_context(ctx)
+        if _ai_ctx is None:
+            await ctx.send("❌ I'm not in any server right now, so I can't "
+                          "pull context for this.")
+            return
+        ctx = _ai_ctx
         if not await self._ai_access_gate(ctx, "glm_enabled"):
             return
         try:
