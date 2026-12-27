@@ -8,12 +8,16 @@ import re
 import time
 from datetime import datetime
 
+import discord
+from discord import app_commands
 from discord.ext import commands
 
 from modules.ai_cache import AICache, glm_pricing_from_settings
 
 
 BOT_ADMIN_ROLE = "Bot Admin"
+_PERSONA_ACCENT = 0x5865F2
+_PERSONA_DATA_ACCENT = 0x7F8C8D
 
 # ~4 chars per token rough estimate
 CHARS_PER_TOKEN = 4
@@ -45,6 +49,13 @@ async def _check_bot_admin(ctx) -> bool:
     if await ctx.bot.is_owner(ctx.author):
         return True
     return any(role.name == BOT_ADMIN_ROLE for role in ctx.author.roles)
+
+
+async def _is_bot_admin(bot, user) -> bool:
+    """Bot owner OR has the Bot Admin role (same rule as /aiconfig)."""
+    if await bot.is_owner(user):
+        return True
+    return any(role.name == BOT_ADMIN_ROLE for role in getattr(user, "roles", []))
 
 
 class Persona(commands.Cog):
@@ -521,6 +532,265 @@ class Persona(commands.Cog):
 
         else:
             await ctx.reply("Unknown action. Use `create`, `delete`, `list`, or `info`.")
+
+    # ------------------------------------------------------------------
+    # /personas - management panel (Components V2, ephemeral)
+    # ------------------------------------------------------------------
+
+    @app_commands.command(name="personas", description="Open the persona management panel")
+    @app_commands.guild_only()
+    async def personas(self, interaction: discord.Interaction):
+        """Ephemeral Components V2 panel for managing personas (Bot Admin)."""
+        if not await _is_bot_admin(self.bot, interaction.user):
+            await interaction.response.send_message("🔒 Bot Admin only.", ephemeral=True)
+            return
+        personas = await self._get_personas(interaction.guild.id)
+        for p in personas:
+            member = interaction.guild.get_member(p["user_id"])
+            p["display"] = member.display_name if member else f"User {p['user_id']}"
+        view = _PersonaPanelView(self, interaction.guild.id, personas)
+        await interaction.response.defer(ephemeral=True)
+        view.message = await interaction.followup.send(view=view, ephemeral=True)
+
+
+class _PersonaCreateButton(discord.ui.Button):
+    """[+] button on the panel that opens the create-persona modal."""
+
+    def __init__(self, cog: "Persona", guild_id: int):
+        super().__init__(label="Create", style=discord.ButtonStyle.success, emoji="➕", row=0)
+        self.cog = cog
+        self.guild_id = guild_id
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(_PersonaCreateModal(self.cog, self.guild_id))
+
+
+class _PersonaSelect(discord.ui.Select):
+    """Dropdown listing existing personas; picking one opens the manage modal."""
+
+    def __init__(self, cog: "Persona", guild_id: int, personas: list):
+        options = [
+            discord.SelectOption(
+                label=p["persona_name"][:100],
+                value=p["persona_name"],
+                description=f"Target: {p['display'][:100]}",
+            )
+            for p in personas
+        ]
+        placeholder = "Select a persona to manage" if options else "No personas yet"
+        super().__init__(
+            placeholder=placeholder,
+            options=options or [discord.SelectOption(label="No personas yet", value="__none__")],
+            disabled=not options,
+            row=1,
+        )
+        self.cog = cog
+        self.guild_id = guild_id
+
+    async def callback(self, interaction: discord.Interaction):
+        if self.values[0] == "__none__":
+            return
+        persona = await self.cog._get_persona(self.guild_id, self.values[0])
+        if not persona:
+            await interaction.response.send_message(
+                "Persona not found - it may have been deleted.", ephemeral=True)
+            return
+        await interaction.response.send_modal(_PersonaManageModal(self.cog, self.guild_id, persona))
+
+
+class _PersonaCreateModal(discord.ui.Modal):
+    """Modal form for creating a new persona.
+
+    Built like aiconfig's modals: each field is a component wrapped in a
+    discord.ui.Label (which supplies the visible label), because UserSelect
+    and RadioGroup take no label of their own.
+    """
+
+    def __init__(self, cog: "Persona", guild_id: int):
+        super().__init__(title="Create Persona", timeout=600)
+        self.cog = cog
+        self.guild_id = guild_id
+
+        self.name_field = discord.ui.TextInput(
+            custom_id="persona::name",
+            placeholder="e.g. ryan",
+            max_length=100,
+            required=True,
+        )
+        self.add_item(discord.ui.Label(text="Persona name", component=self.name_field))
+
+        self.target = discord.ui.UserSelect(
+            custom_id="persona::target",
+            placeholder="Select the user to emulate",
+            required=True,
+        )
+        self.add_item(discord.ui.Label(text="Target user", component=self.target))
+
+        self.tokens = discord.ui.TextInput(
+            custom_id="persona::tokens",
+            placeholder="50000",
+            default="50000",
+            max_length=9,
+            required=False,
+        )
+        self.add_item(discord.ui.Label(text="Voice sample tokens", component=self.tokens))
+
+        self.provider = discord.ui.RadioGroup(
+            custom_id="persona::provider",
+            options=[
+                discord.RadioGroupOption(label="Copilot", value="copilot", default=True),
+                discord.RadioGroupOption(label="GLM", value="glm"),
+            ],
+            required=True,
+        )
+        self.add_item(discord.ui.Label(text="LLM provider", component=self.provider))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        persona_name = self.name_field.value.strip()
+        target_user = self.target.values[0]
+        try:
+            sample_tokens = int(self.tokens.value or "50000")
+        except ValueError:
+            sample_tokens = 50000
+        sample_tokens = max(1000, min(sample_tokens, 500000))
+        provider = self.provider.value or "copilot"
+
+        await self.cog._create_persona(
+            self.guild_id, persona_name, target_user.id,
+            interaction.user.id, sample_tokens, provider,
+        )
+        await self.cog._register_persona_command(persona_name)
+        await interaction.response.send_message(
+            f"✅ Persona `{persona_name}` created. Use `!clai-{persona_name}` or `/clai-{persona_name}`.",
+            ephemeral=True,
+        )
+        await _refresh_persona_panel(interaction)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        await interaction.response.send_message(f"❌ Error: {error}", ephemeral=True)
+
+
+class _PersonaManageModal(discord.ui.Modal):
+    """Modal form for editing/deleting an existing persona."""
+
+    def __init__(self, cog: "Persona", guild_id: int, persona: dict):
+        super().__init__(title="Manage Persona", timeout=600)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.persona = persona
+
+        self.tokens = discord.ui.TextInput(
+            custom_id="persona::tokens",
+            default=str(persona["sample_tokens"]),
+            max_length=9,
+            required=False,
+        )
+        self.add_item(discord.ui.Label(text="Voice sample tokens", component=self.tokens))
+
+        self.provider = discord.ui.RadioGroup(
+            custom_id="persona::provider",
+            options=[
+                discord.RadioGroupOption(
+                    label="Copilot", value="copilot",
+                    default=(persona["provider"] == "copilot")),
+                discord.RadioGroupOption(
+                    label="GLM", value="glm",
+                    default=(persona["provider"] == "glm")),
+            ],
+            required=True,
+        )
+        self.add_item(discord.ui.Label(text="LLM provider", component=self.provider))
+
+        self.action = discord.ui.RadioGroup(
+            custom_id="persona::action",
+            options=[
+                discord.RadioGroupOption(label="Save changes", value="save", default=True),
+                discord.RadioGroupOption(label="Delete persona", value="delete"),
+            ],
+            required=True,
+        )
+        self.add_item(discord.ui.Label(text="Action", component=self.action))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if self.action.value == "delete":
+            await self.cog._delete_persona(self.guild_id, self.persona["persona_name"])
+            await self.cog._unregister_persona_command(self.persona["persona_name"])
+            await interaction.response.send_message(
+                f"🗑️ Persona `{self.persona['persona_name']}` deleted.", ephemeral=True)
+        else:
+            try:
+                sample_tokens = int(self.tokens.value or self.persona["sample_tokens"])
+            except ValueError:
+                sample_tokens = self.persona["sample_tokens"]
+            sample_tokens = max(1000, min(sample_tokens, 500000))
+            provider = self.provider.value or self.persona["provider"]
+            await self.cog._create_persona(
+                self.guild_id, self.persona["persona_name"], self.persona["user_id"],
+                self.persona["created_by"], sample_tokens, provider,
+            )
+            await interaction.response.send_message(
+                f"✅ Persona `{self.persona['persona_name']}` updated.", ephemeral=True)
+        await _refresh_persona_panel(interaction)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        await interaction.response.send_message(f"❌ Error: {error}", ephemeral=True)
+
+
+class _PersonaPanelView(discord.ui.LayoutView):
+    """Ephemeral Components V2 panel for managing personas."""
+
+    def __init__(self, cog: "Persona", guild_id: int, personas: list):
+        super().__init__(timeout=600)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.personas = personas
+        self.message: discord.Message | None = None
+
+        identity = discord.ui.Container(accent_color=_PERSONA_ACCENT)
+        identity.add_item(discord.ui.TextDisplay("## 🎭 Persona Manager"))
+        identity.add_item(discord.ui.Separator())
+        identity.add_item(discord.ui.TextDisplay(
+            "Create and manage `!clai-<name>` personas. Each one emulates a Discord "
+            "user's voice from their chat history."
+        ))
+        identity.add_item(_PersonaCreateButton(cog, guild_id))
+        self.add_item(identity)
+
+        data = discord.ui.Container(accent_color=_PERSONA_DATA_ACCENT)
+        data.add_item(discord.ui.TextDisplay("### 📋 Existing Personas"))
+        data.add_item(discord.ui.Separator())
+        if personas:
+            lines = []
+            for p in personas:
+                lines.append(
+                    f"`{p['persona_name']}` - target {p['display']}, "
+                    f"{p['sample_tokens']:,} tokens, {p['provider']}"
+                )
+            data.add_item(discord.ui.TextDisplay("\n".join(lines)))
+        else:
+            data.add_item(discord.ui.TextDisplay("_No personas yet. Use the Create button above._"))
+        self.add_item(data)
+
+        edit = discord.ui.Container(accent_color=_PERSONA_ACCENT)
+        edit.add_item(discord.ui.TextDisplay("### ✏️ Edit or Delete"))
+        edit.add_item(discord.ui.Separator())
+        edit.add_item(_PersonaSelect(cog, guild_id, personas))
+        self.add_item(edit)
+
+
+async def _refresh_persona_panel(interaction: discord.Interaction):
+    """Rebuild the panel in place after a create/update/delete so the roster stays current."""
+    view = interaction.view
+    if not isinstance(view, _PersonaPanelView) or view.message is None:
+        return
+    personas = await view.cog._get_personas(view.guild_id)
+    guild = interaction.client.get_guild(view.guild_id)
+    for p in personas:
+        member = guild.get_member(p["user_id"]) if guild else None
+        p["display"] = member.display_name if member else f"User {p['user_id']}"
+    fresh = _PersonaPanelView(view.cog, view.guild_id, personas)
+    fresh.message = view.message
+    await view.message.edit(view=fresh)
 
 
 async def setup(bot):
