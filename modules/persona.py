@@ -128,15 +128,21 @@ class Persona(commands.Cog):
 
     async def _create_persona(self, guild_id: int, name: str, user_id: int,
                                created_by: int, sample_tokens: int = 50000,
-                               provider: str = "copilot"):
-        """Create or update a persona."""
+                               provider: str = "copilot",
+                               created_at: float | None = None):
+        """Create or update a persona.
+
+        `created_at` preserves the original creation timestamp on an edit;
+        when omitted (the create path) the row is stamped with now().
+        """
         await self._ensure_persona_table()
         db = await self.ai_cache.get_db()
         await db.execute(
             "INSERT OR REPLACE INTO personas "
             "(guild_id, persona_name, user_id, sample_tokens, provider, created_by, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [guild_id, name.lower(), user_id, sample_tokens, provider, created_by, time.time()])
+            [guild_id, name.lower(), user_id, sample_tokens, provider, created_by,
+             created_at if created_at is not None else time.time()])
         await db.commit()
 
     async def _delete_persona(self, guild_id: int, name: str):
