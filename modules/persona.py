@@ -19,6 +19,11 @@ BOT_ADMIN_ROLE = "Bot Admin"
 _PERSONA_ACCENT = 0x5865F2
 _PERSONA_DATA_ACCENT = 0x7F8C8D
 
+# Persona name rules shared by the !claipersona path and the /personas panel.
+_PERSONA_NAME_RE = re.compile(r"^[a-z0-9_-]+$")
+_RESERVED_PERSONA_NAMES = frozenset(
+    {"ai", "config", "help", "status", "persona", "reset", "summary"})
+
 # ~4 chars per token rough estimate
 CHARS_PER_TOKEN = 4
 
@@ -429,13 +434,12 @@ class Persona(commands.Cog):
             name = parts[0].lower().strip()
 
             # Validate name
-            if not re.match(r'^[a-z0-9_-]+$', name):
+            if not _PERSONA_NAME_RE.match(name):
                 await ctx.reply("Persona name must be lowercase alphanumeric, hyphens, or underscores.")
                 return
 
             # Don't allow names that collide with existing commands
-            reserved = {"ai", "config", "help", "status", "persona", "reset", "summary"}
-            if name in reserved:
+            if name in _RESERVED_PERSONA_NAMES:
                 await ctx.reply(f"Name `{name}` is reserved.")
                 return
 
@@ -655,13 +659,18 @@ class _PersonaCreateModal(discord.ui.Modal):
         self.add_item(discord.ui.Label(text="LLM provider", component=self.provider))
 
     async def on_submit(self, interaction: discord.Interaction):
-        # Match the !claipersona create path: lowercase the name and clamp the
-        # token budget the same way, so the DB row, the registered command, and
-        # the displayed value all agree.
+        # Match the !claipersona create path: lowercase, validate against the
+        # shared name rules, and clamp the token budget the same way, so the DB
+        # row, the registered command, and the displayed value all agree.
         persona_name = self.name_field.value.strip().lower()
-        if not persona_name:
+        if not _PERSONA_NAME_RE.match(persona_name):
             await interaction.response.send_message(
-                "❌ Persona name can't be empty.", ephemeral=True)
+                "❌ Persona name must be lowercase alphanumeric, hyphens, or underscores.",
+                ephemeral=True)
+            return
+        if persona_name in _RESERVED_PERSONA_NAMES:
+            await interaction.response.send_message(
+                f"❌ Name `{persona_name}` is reserved.", ephemeral=True)
             return
         target_user = self.target.values[0]
         try:
@@ -784,7 +793,10 @@ class _PersonaPanelView(discord.ui.LayoutView):
             "Create and manage `!clai-<name>` personas. Each one emulates a Discord "
             "user's voice from their chat history."
         ))
-        identity.add_item(_PersonaCreateButton(self))
+        # Components V2 containers only accept ActionRows for interactive
+        # components, so the button and the select each ride in an ActionRow
+        # (same as aiconfig's panel).
+        identity.add_item(discord.ui.ActionRow(_PersonaCreateButton(self)))
         self.add_item(identity)
 
         data = discord.ui.Container(accent_color=_PERSONA_DATA_ACCENT)
@@ -805,7 +817,10 @@ class _PersonaPanelView(discord.ui.LayoutView):
         edit = discord.ui.Container(accent_color=_PERSONA_ACCENT)
         edit.add_item(discord.ui.TextDisplay("### ✏️ Edit or Delete"))
         edit.add_item(discord.ui.Separator())
-        edit.add_item(_PersonaSelect(self))
+        if len(personas) > 25:
+            edit.add_item(discord.ui.TextDisplay(
+                "_The picker lists the first 25; manage the rest with `!claipersona`._"))
+        edit.add_item(discord.ui.ActionRow(_PersonaSelect(self)))
         self.add_item(edit)
 
 

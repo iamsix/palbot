@@ -84,6 +84,33 @@ class PersonaPanelViewTests(unittest.TestCase):
         view = _PersonaPanelView(_cog(), _guild(), [_persona()])
         self.assertEqual(view.personas[0]["display"], "Test User")
 
+    def test_interactive_components_ride_inside_action_rows(self):
+        # Components V2 containers reject bare buttons/selects; Discord only
+        # accepts them wrapped in an ActionRow. Guard the payload shape so the
+        # panel is not rejected at send time.
+        view = _PersonaPanelView(_cog(_persona()), _guild(), [_persona()])
+        for container in view.children:
+            for child in container.children:
+                self.assertNotIsInstance(child, (discord.ui.Button, discord.ui.Select))
+        self.assertTrue(any(isinstance(i, discord.ui.ActionRow)
+                            for i in view.walk_children()))
+        self.assertTrue(any(isinstance(i, discord.ui.Button)
+                            for i in view.walk_children()))
+        self.assertTrue(any(isinstance(i, _PersonaSelect)
+                            for i in view.walk_children()))
+
+    def test_overflow_note_and_select_cap_past_25_personas(self):
+        # Discord string selects cap at 25 options; the panel must not build an
+        # oversized payload, and must tell the admin how to reach the rest.
+        personas = [_persona(name=f"p{i}") for i in range(26)]
+        view = _PersonaPanelView(_cog(), _guild(), personas)
+        select = next(i for i in view.walk_children()
+                      if isinstance(i, _PersonaSelect))
+        self.assertEqual(len(select._underlying.options), 25)
+        contents = [i.content for i in view.walk_children()
+                    if isinstance(i, discord.ui.TextDisplay)]
+        self.assertTrue(any("first 25" in c for c in contents))
+
     def test_create_button_opens_create_modal(self):
         import asyncio
         view = _PersonaPanelView(_cog(), _guild(), [])
@@ -149,6 +176,27 @@ class PersonaModalSubmitTests(unittest.IsolatedAsyncioTestCase):
         args = cog._create_persona.await_args.args
         self.assertEqual(args[4], 200000)  # token budget clamped to the max
         self.assertEqual(args[5], "glm")
+
+    async def test_create_modal_rejects_invalid_name(self):
+        cog = _cog()
+        modal = _PersonaCreateModal(self._panel(cog))
+        modal.name_field._value = "Two Words!"  # space + punctuation
+        modal.target._values = [SimpleNamespace(id=42)]
+        interaction = mock_interaction()
+        await modal.on_submit(interaction)
+        cog._create_persona.assert_not_awaited()
+        self.assertIn("lowercase alphanumeric",
+                      interaction.response.send_message.await_args.args[0])
+
+    async def test_create_modal_rejects_reserved_name(self):
+        cog = _cog()
+        modal = _PersonaCreateModal(self._panel(cog))
+        modal.name_field._value = "ai"  # reserved
+        modal.target._values = [SimpleNamespace(id=42)]
+        interaction = mock_interaction()
+        await modal.on_submit(interaction)
+        cog._create_persona.assert_not_awaited()
+        self.assertIn("reserved", interaction.response.send_message.await_args.args[0])
 
     async def test_manage_modal_delete_unregisters_command(self):
         cog = _cog()
