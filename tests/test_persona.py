@@ -270,5 +270,37 @@ class PersonaModalStructureTests(unittest.TestCase):
             self.assertNotIn("callback", cls.__dict__)
 
 
+class CreatePersonaDbTests(unittest.IsolatedAsyncioTestCase):
+    """Real-DB regression test for the manage modal's save path.
+
+    The mock-based tests above stub _create_persona with an AsyncMock, which
+    silently accepts any keyword argument. That is exactly how the original
+    bug slipped through: the modal passed created_at= to a method that did
+    not have the parameter. This test drives the real method, so a signature
+    mismatch fails here.
+    """
+
+    async def test_create_persona_accepts_and_preserves_created_at(self):
+        import tempfile
+        from modules.ai_cache import AICache
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cog = Persona.__new__(Persona)  # skip the bot-dependent __init__
+        cog.ai_cache = AICache(tmp.name)
+        try:
+            await cog._create_persona(1, "test", 42, 42, 50000, "copilot")
+            # The manage modal's save path: update provider/tokens while
+            # preserving the original created_at.
+            await cog._create_persona(1, "test", 42, 42, 60000, "glm",
+                                      created_at=1234.5)
+            persona = await cog._get_persona(1, "test")
+            self.assertEqual(persona["provider"], "glm")
+            self.assertEqual(persona["sample_tokens"], 60000)
+            self.assertEqual(persona["created_at"], 1234.5)
+        finally:
+            await cog.ai_cache.close()
+
+
 if __name__ == "__main__":
     unittest.main()
