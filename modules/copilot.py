@@ -53,6 +53,36 @@ async def _check_bot_admin(ctx) -> bool:
     return any(role.name == BOT_ADMIN_ROLE for role in roles)
 
 
+def _format_models_reply(base_url: str, catalog: list, caps: dict) -> str:
+    """Plain-text listing of a gateway's advertised models for !models.
+
+    Deliberately markdown-free: the catalog fields come from an arbitrary
+    endpoint, so nothing here is safe to treat as Discord formatting.
+    """
+    if not catalog:
+        return (f"🔎 No model catalog advertised at `{base_url}` "
+                "(endpoint unreachable, or it serves no /v1/models list).")
+    lines = [f"🔎 Models advertised at `{base_url}`:"]
+    for entry in catalog:
+        model_id = entry.get("id") or "?"
+        name = entry.get("name")
+        bits = []
+        cap = caps.get(model_id)
+        if cap:
+            bits.append(f"context {cap:,}")
+        availability = entry.get("availability")
+        if availability:
+            bits.append(str(availability))
+        arch = entry.get("architecture")
+        if isinstance(arch, dict):
+            inputs = arch.get("input_modalities") or []
+            if inputs:
+                bits.append("input: " + "+".join(str(i) for i in inputs))
+        label = f"{model_id} ({name})" if name and name != model_id else model_id
+        lines.append("• " + label + ((" · " + " · ".join(bits)) if bits else ""))
+    return "\n".join(lines)
+
+
 class _ChannelProxy:
     """Presents a guild channel's id (for settings + history lookup) while
     routing the typing indicator to the DM, so a DM interaction doesn't make
@@ -2422,6 +2452,25 @@ RULES:
                 })
             if show_debug:
                 debug_parts.append(f"tools={rounds}round")
+
+    @commands.command(name="models")
+    @commands.guild_only()
+    async def models(self, ctx):
+        """List the models the configured GLM endpoint advertises, with metadata."""
+        if not await _check_bot_admin(ctx):
+            if not await self.ai_cache.acl_check(ctx.guild.id, ctx.author.id):
+                await ctx.reply("🔒 You don't have access to AI commands. Ask a Bot Admin to run "
+                                "`!clai-acl add <your-mention> allow`.")
+                return
+        base_url = await self.ai_cache.get_setting(ctx.guild.id, ctx.channel.id, "glm_base_url")
+        api_key = (await self.ai_cache.get_setting(ctx.guild.id, None, "glm_api_key")
+                   or await self.ai_cache.get_setting(ctx.guild.id, ctx.channel.id, "glm_api_key"))
+        self.glm_provider.base_url = base_url
+        self.glm_provider.api_key = api_key
+        await self.glm_provider.refresh_context_limits(force=True)
+        reply = _format_models_reply(base_url, self.glm_provider.model_catalog(),
+                                     self.glm_provider.context_caps())
+        await ctx.reply(reply)
 
     @commands.command()
     async def glm(self, ctx, *, ask: str):

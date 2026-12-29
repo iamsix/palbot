@@ -21,8 +21,9 @@ def _context_caps_from_models(data: list) -> Dict[str, int]:
     """Per-model prompt budgets from a /v1/models payload (qengine fields).
 
     max_prompt_tokens is already the prompt-only budget; when a gateway only
-    advertises max_model_len (prompt + reply of one conversation), subtract
-    the overhead reserve. Models without either are skipped.
+    advertises a total context (max_model_len or context_length, prompt +
+    reply of one conversation), subtract the overhead reserve. Models
+    without any of the three are skipped.
     """
     caps = {}
     for entry in data or []:
@@ -30,6 +31,8 @@ def _context_caps_from_models(data: list) -> Dict[str, int]:
         cap = entry.get("max_prompt_tokens")
         if cap is None and entry.get("max_model_len"):
             cap = entry["max_model_len"] - CONTEXT_OVERHEAD_TOKENS
+        elif cap is None and entry.get("context_length"):
+            cap = entry["context_length"] - CONTEXT_OVERHEAD_TOKENS
         if model and cap:
             caps[model] = int(cap)
     return caps
@@ -74,6 +77,9 @@ class OpenAIProvider(LLMProvider):
         # case resolve_context_limit falls back to the per-channel setting.
         self._context_limits: Dict[str, int] = {}
         self._context_fetched_at = 0.0
+        # Raw /v1/models entries from the last successful refresh, kept for
+        # catalog display (!models); empty until discovered.
+        self._model_catalog: list = []
 
     async def refresh_context_limits(self, force: bool = False) -> Dict[str, int]:
         """Cache the context caps the gateway advertises for its models.
@@ -89,7 +95,10 @@ class OpenAIProvider(LLMProvider):
         # /props lives at the server root; the configured base_url ends in /v1.
         props_root = base_url[:-3] if base_url.endswith("/v1") else base_url
         data = await self._get_gateway_json(f"{base_url}/models") or {}
-        caps = _context_caps_from_models(data.get("data") or [])
+        entries = [e for e in (data.get("data") or []) if isinstance(e, dict)]
+        if entries:
+            self._model_catalog = entries
+        caps = _context_caps_from_models(entries)
         if not caps:
             # llama.cpp servers carry no context metadata on /v1/models;
             # their /props advertises the served n_ctx.
@@ -116,6 +125,14 @@ class OpenAIProvider(LLMProvider):
         except Exception as exc:  # unreachable gateway: keep old/empty cache
             self.bot.logger.debug(f"glm context discovery failed ({url}): {exc}")
             return None
+
+    def model_catalog(self) -> list:
+        """Raw /v1/models entries from the last refresh (may be empty)."""
+        return list(self._model_catalog)
+
+    def context_caps(self) -> Dict[str, int]:
+        """Copy of the discovered per-model prompt budgets."""
+        return dict(self._context_limits)
 
     def context_limit_for(self, model: str):
         """The gateway-advertised prompt budget for `model`, if known."""
@@ -200,4 +217,5 @@ class OpenAIProvider(LLMProvider):
 
     def __repr__(self):
         return (f"OpenAIProvider(base_url={self.base_url!r}, "
-                f"max_context_tokens={self.max_context_tokens!r})")
+                f"discovered_caps={len(self._context_limits)}, "
+                f"catalog_models={len(self._model_catalog)})")
