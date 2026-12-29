@@ -78,8 +78,12 @@ class OpenAIProvider(LLMProvider):
         self._context_limits: Dict[str, int] = {}
         self._context_fetched_at = 0.0
         # Raw /v1/models entries from the last successful refresh, kept for
-        # catalog display (!models); empty until discovered.
+        # catalog display (!models); empty until discovered. The URL is the
+        # endpoint they were captured from: model_catalog() hides the catalog
+        # once the provider is re-pointed elsewhere, so a failed refresh
+        # against a new gateway can't show the old gateway's models.
         self._model_catalog: list = []
+        self._model_catalog_url: str = ""
 
     async def refresh_context_limits(self, force: bool = False) -> Dict[str, int]:
         """Cache the context caps the gateway advertises for its models.
@@ -98,6 +102,7 @@ class OpenAIProvider(LLMProvider):
         entries = [e for e in (data.get("data") or []) if isinstance(e, dict)]
         if entries:
             self._model_catalog = entries
+            self._model_catalog_url = base_url
         caps = _context_caps_from_models(entries)
         if not caps:
             # llama.cpp servers carry no context metadata on /v1/models;
@@ -127,7 +132,13 @@ class OpenAIProvider(LLMProvider):
             return None
 
     def model_catalog(self) -> list:
-        """Raw /v1/models entries from the last refresh (may be empty)."""
+        """Raw /v1/models entries from the last refresh (may be empty).
+
+        Empty when the catalog was captured from a different base_url than
+        the provider is currently configured with.
+        """
+        if self._model_catalog_url != self.base_url:
+            return []
         return list(self._model_catalog)
 
     def context_caps(self) -> Dict[str, int]:

@@ -53,6 +53,11 @@ async def _check_bot_admin(ctx) -> bool:
     return any(role.name == BOT_ADMIN_ROLE for role in roles)
 
 
+# Cap on how many catalog entries !models lists, so a gateway serving a
+# huge catalog can't push the reply past Discord's message-length limit.
+_MODELS_REPLY_MAX_LINES = 35
+
+
 def _format_models_reply(base_url: str, catalog: list, caps: dict) -> str:
     """Plain-text listing of a gateway's advertised models for !models.
 
@@ -63,7 +68,8 @@ def _format_models_reply(base_url: str, catalog: list, caps: dict) -> str:
         return (f"🔎 No model catalog advertised at `{base_url}` "
                 "(endpoint unreachable, or it serves no /v1/models list).")
     lines = [f"🔎 Models advertised at `{base_url}`:"]
-    for entry in catalog:
+    shown = catalog[:_MODELS_REPLY_MAX_LINES]
+    for entry in shown:
         model_id = entry.get("id") or "?"
         name = entry.get("name")
         bits = []
@@ -80,6 +86,8 @@ def _format_models_reply(base_url: str, catalog: list, caps: dict) -> str:
                 bits.append("input: " + "+".join(str(i) for i in inputs))
         label = f"{model_id} ({name})" if name and name != model_id else model_id
         lines.append("• " + label + ((" · " + " · ".join(bits)) if bits else ""))
+    if len(catalog) > len(shown):
+        lines.append(f"… and {len(catalog) - len(shown)} more")
     return "\n".join(lines)
 
 
