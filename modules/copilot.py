@@ -56,6 +56,9 @@ async def _check_bot_admin(ctx) -> bool:
 # Cap on how many catalog entries !models lists, so a gateway serving a
 # huge catalog can't push the reply past Discord's message-length limit.
 _MODELS_REPLY_MAX_LINES = 35
+# ...and a character cap on the rendered reply: one very long model name can
+# blow Discord's 2000-char limit on its own, entry count aside.
+_MODELS_REPLY_MAX_CHARS = 1900
 
 
 def _format_models_reply(base_url: str, catalog: list, caps: dict) -> str:
@@ -69,6 +72,7 @@ def _format_models_reply(base_url: str, catalog: list, caps: dict) -> str:
                 "(endpoint unreachable, or it serves no /v1/models list).")
     lines = [f"🔎 Models advertised at `{base_url}`:"]
     shown = catalog[:_MODELS_REPLY_MAX_LINES]
+    omitted = len(catalog) - len(shown)
     for entry in shown:
         model_id = entry.get("id") or "?"
         name = entry.get("name")
@@ -86,9 +90,17 @@ def _format_models_reply(base_url: str, catalog: list, caps: dict) -> str:
                 bits.append("input: " + "+".join(str(i) for i in inputs))
         label = f"{model_id} ({name})" if name and name != model_id else model_id
         lines.append("• " + label + ((" · " + " · ".join(bits)) if bits else ""))
-    if len(catalog) > len(shown):
-        lines.append(f"… and {len(catalog) - len(shown)} more")
-    return "\n".join(lines)
+    # Drop entries from the tail until the reply fits Discord's limit,
+    # counting the dropped ones (plus the entry-count cap) in the notice.
+    while len(lines) > 1 and len("\n".join(lines)) > _MODELS_REPLY_MAX_CHARS:
+        lines.pop()
+        omitted += 1
+    if omitted:
+        lines.append(f"… and {omitted} more")
+    text = "\n".join(lines)
+    if len(text) > 2000:  # pathological single line (e.g. a huge base_url)
+        text = text[:1999] + "…"
+    return text
 
 
 class _ChannelProxy:
@@ -2473,12 +2485,16 @@ RULES:
         base_url = await self.ai_cache.get_setting(ctx.guild.id, ctx.channel.id, "glm_base_url")
         api_key = (await self.ai_cache.get_setting(ctx.guild.id, None, "glm_api_key")
                    or await self.ai_cache.get_setting(ctx.guild.id, ctx.channel.id, "glm_api_key"))
-        self.glm_provider.base_url = base_url
-        self.glm_provider.api_key = api_key
-        await self.glm_provider.refresh_context_limits(force=True)
-        reply = _format_models_reply(base_url, self.glm_provider.model_catalog(),
-                                     self.glm_provider.context_caps())
-        await ctx.reply(reply)
+        # Request-local discovery provider: reconfiguring the shared
+        # glm_provider here could redirect an in-flight !glm request in
+        # another channel to this channel's endpoint.
+        provider = OpenAIProvider(self.bot, base_url=base_url, api_key=api_key)
+        await provider.refresh_context_limits(force=True)
+        reply = _format_models_reply(base_url, provider.model_catalog(),
+                                     provider.context_caps())
+        # Catalog fields come from an arbitrary endpoint; never let them
+        # ping anyone (@everyone, role/user mentions).
+        await ctx.reply(reply, allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command()
     async def glm(self, ctx, *, ask: str):

@@ -56,6 +56,7 @@ class GLMContextLimitTests(unittest.IsolatedAsyncioTestCase):
     def test_single_model_gateway_falls_back_by_alias(self):
         provider = OpenAIProvider(Mock())
         provider._context_limits = {"qwen4": 100000}
+        provider._context_limits_url = provider.base_url
         self.assertEqual(provider.context_limit_for("qwen4"), 100000)
         self.assertEqual(provider.context_limit_for("alias"), 100000)
         provider._context_limits = {"a": 1, "b": 2}
@@ -71,6 +72,7 @@ class GLMContextLimitTests(unittest.IsolatedAsyncioTestCase):
         copilot = Copilot.__new__(Copilot)
         provider = OpenAIProvider(Mock())
         provider._context_limits = {"glm": cap}
+        provider._context_limits_url = provider.base_url
         provider.refresh_context_limits = AsyncMock()
         copilot.glm_provider = provider
         return copilot

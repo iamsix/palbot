@@ -4,6 +4,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import discord
+
 from modules.copilot import Copilot, _format_models_reply
 from modules.llm_providers import OpenAIProvider
 from modules.llm_providers.openai import (CONTEXT_OVERHEAD_TOKENS,
@@ -75,6 +77,38 @@ class ModelCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider.model_catalog(),
                          [{"id": "m", "context_length": 50000}])
 
+    async def test_successful_empty_response_replaces_catalog(self):
+        # A gateway that removed all its models must stop advertising the
+        # old list; only a FAILED request keeps the stale cache.
+        provider = OpenAIProvider(Mock())
+        provider._get_gateway_json = AsyncMock(side_effect=[
+            {"data": [{"id": "old"}]},
+            {},             # /props fallback for the first refresh
+            {"data": []},   # successful but empty
+            {},             # /props fallback for the empty refresh
+        ])
+        await provider.refresh_context_limits(force=True)
+        self.assertEqual([e["id"] for e in provider.model_catalog()], ["old"])
+        await provider.refresh_context_limits(force=True)
+        self.assertEqual(provider.model_catalog(), [])
+
+    async def test_caps_from_another_endpoint_are_hidden(self):
+        # Caps discovered from gateway A must not be reported once the
+        # provider is re-pointed at gateway B (nor served from the TTL fast
+        # path), mirroring the catalog's endpoint binding.
+        provider = OpenAIProvider(Mock())
+        provider._get_gateway_json = AsyncMock(return_value={
+            "data": [{"id": "m", "context_length": 100000}]})
+        await provider.refresh_context_limits(force=True)
+        self.assertIsNotNone(provider.context_limit_for("m"))
+        provider.base_url = "https://other-gateway.test/v1"
+        self.assertIsNone(provider.context_limit_for("m"))
+        self.assertEqual(provider.context_caps(), {})
+        # The TTL fast path must not resurrect A's caps for B either.
+        provider._get_gateway_json = AsyncMock(side_effect=[{"data": []}, {}])
+        await provider.refresh_context_limits(force=False)
+        self.assertEqual(provider.context_caps(), {})
+
     def test_repr_does_not_crash(self):
         # Regression: __repr__ used to reference a nonexistent attribute.
         provider = OpenAIProvider(Mock())
@@ -112,17 +146,34 @@ class FormatModelsReplyTests(unittest.TestCase):
         self.assertNotIn("m35\n", out + "\n")  # listing stops at the cap
         self.assertLessEqual(len(out.split("\n")), 37)
 
+    def test_reply_is_bounded_by_characters_not_just_entries(self):
+        # The entry cap alone is not enough: one very long model name can
+        # push the reply past Discord's 2000-char limit on its own.
+        entries = [{"id": f"model-{i}", "name": "x" * 300} for i in range(50)]
+        out = _format_models_reply("https://x/v1", entries, {})
+        self.assertLessEqual(len(out), 2000)
+        self.assertIn("more", out)
+
+    def test_pathological_single_line_is_hard_truncated(self):
+        # Even a single over-long line (huge base_url) must not overflow.
+        out = _format_models_reply("u" * 3000, [{"id": "m"}], {})
+        self.assertLessEqual(len(out), 2000)
+
 
 class ModelsCommandTests(unittest.IsolatedAsyncioTestCase):
-    """The !models command callback: ACL gate and catalog reply."""
+    """The !models command callback: ACL gate, request-local discovery, and a
+    mentions-off reply that never reconfigures the shared chat provider."""
 
     def setUp(self):
         self.cog = Copilot.__new__(Copilot)
+        self.cog.bot = Mock()
         self.cog.ai_cache = SimpleNamespace(
             acl_check=AsyncMock(return_value=True),
             get_setting=AsyncMock(side_effect=lambda g, c, key: {
                 "glm_base_url": "https://gw.test/v1",
                 "glm_api_key": "k"}.get(key)))
+        # Sentinel shared provider: discovery must not touch it.
+        self.cog.glm_provider = SimpleNamespace(base_url=None, api_key=None)
         self.ctx = SimpleNamespace(
             guild=SimpleNamespace(id=1),
             channel=SimpleNamespace(id=2),
@@ -132,24 +183,46 @@ class ModelsCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_denied_user_gets_acl_message_and_no_discovery(self):
         self.cog.ai_cache.acl_check = AsyncMock(return_value=False)
-        self.cog.glm_provider = Mock()
         with patch("modules.copilot._check_bot_admin",
-                   AsyncMock(return_value=False)):
+                   AsyncMock(return_value=False)), \
+             patch("modules.copilot.OpenAIProvider") as provider_cls:
             await Copilot.models.callback(self.cog, self.ctx)
         self.assertIn("🔒", self.ctx.reply.await_args.args[0])
-        self.cog.glm_provider.refresh_context_limits.assert_not_called()
+        provider_cls.assert_not_called()
 
-    async def test_allowed_user_replies_with_catalog(self):
+    async def test_allowed_user_uses_request_local_provider(self):
         provider = OpenAIProvider(Mock())
         provider._get_gateway_json = AsyncMock(return_value={"data": [
             {"id": "qwen4", "name": "Qwen4", "context_length": 1048576}]})
-        self.cog.glm_provider = provider
         with patch("modules.copilot._check_bot_admin",
-                   AsyncMock(return_value=True)):
+                   AsyncMock(return_value=True)), \
+             patch("modules.copilot.OpenAIProvider",
+                   return_value=provider) as provider_cls:
             await Copilot.models.callback(self.cog, self.ctx)
+        # A fresh, request-local provider was built from the configured endpoint.
+        provider_cls.assert_called_once()
+        self.assertEqual(provider_cls.call_args.kwargs["base_url"],
+                         "https://gw.test/v1")
+        # The shared chat provider was NOT reconfigured by discovery.
+        self.assertIsNone(self.cog.glm_provider.base_url)
+        self.assertIsNone(self.cog.glm_provider.api_key)
         reply = self.ctx.reply.await_args.args[0]
         self.assertIn("qwen4", reply)
         self.assertIn(f"{1048576 - CONTEXT_OVERHEAD_TOKENS:,}", reply)
+
+    async def test_reply_disables_mentions(self):
+        # Catalog fields come from an arbitrary endpoint, so a name like
+        # @everyone must not ping anyone: the reply disables mentions.
+        provider = OpenAIProvider(Mock())
+        provider._get_gateway_json = AsyncMock(return_value={"data": [
+            {"id": "m1", "name": "@everyone"}]})
+        with patch("modules.copilot._check_bot_admin",
+                   AsyncMock(return_value=True)), \
+             patch("modules.copilot.OpenAIProvider", return_value=provider):
+            await Copilot.models.callback(self.cog, self.ctx)
+        am = self.ctx.reply.await_args.kwargs["allowed_mentions"]
+        self.assertIsInstance(am, discord.AllowedMentions)
+        self.assertFalse(am.everyone or am.users or am.roles or am.replied_user)
 
 
 if __name__ == "__main__":

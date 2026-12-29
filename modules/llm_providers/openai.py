@@ -84,6 +84,9 @@ class OpenAIProvider(LLMProvider):
         # against a new gateway can't show the old gateway's models.
         self._model_catalog: list = []
         self._model_catalog_url: str = ""
+        # The endpoint the context caps were discovered from; caps from a
+        # different gateway must never be reported for this one.
+        self._context_limits_url: str = ""
 
     async def refresh_context_limits(self, force: bool = False) -> Dict[str, int]:
         """Cache the context caps the gateway advertises for its models.
@@ -91,16 +94,21 @@ class OpenAIProvider(LLMProvider):
         Best-effort: an endpoint without qengine-style metadata simply leaves
         the cache empty and callers fall back to configured settings.
         """
+        _api_key, base_url = await self.get_auth()
         now = time.monotonic()
         if (not force and self._context_limits
+                and self._context_limits_url == base_url
                 and now - self._context_fetched_at < CONTEXT_CACHE_TTL_S):
             return self._context_limits
-        _api_key, base_url = await self.get_auth()
         # /props lives at the server root; the configured base_url ends in /v1.
         props_root = base_url[:-3] if base_url.endswith("/v1") else base_url
-        data = await self._get_gateway_json(f"{base_url}/models") or {}
-        entries = [e for e in (data.get("data") or []) if isinstance(e, dict)]
-        if entries:
+        data = await self._get_gateway_json(f"{base_url}/models")
+        entries = []
+        if data is not None:
+            # A successful response replaces the catalog even when empty: a
+            # gateway that removed all its models must not keep advertising
+            # the old list. Only a failed request keeps the stale cache.
+            entries = [e for e in (data.get("data") or []) if isinstance(e, dict)]
             self._model_catalog = entries
             self._model_catalog_url = base_url
         caps = _context_caps_from_models(entries)
@@ -111,6 +119,7 @@ class OpenAIProvider(LLMProvider):
             caps = _caps_from_props_payload(props)
         if caps:
             self._context_limits = caps
+            self._context_limits_url = base_url
             self._context_fetched_at = now
         return self._context_limits
 
@@ -142,11 +151,19 @@ class OpenAIProvider(LLMProvider):
         return list(self._model_catalog)
 
     def context_caps(self) -> Dict[str, int]:
-        """Copy of the discovered per-model prompt budgets."""
+        """Copy of the discovered per-model prompt budgets.
+
+        Empty when the caps were discovered from a different endpoint than
+        the provider is currently configured with.
+        """
+        if self._context_limits_url != self.base_url:
+            return {}
         return dict(self._context_limits)
 
     def context_limit_for(self, model: str):
         """The gateway-advertised prompt budget for `model`, if known."""
+        if self._context_limits_url != self.base_url:
+            return None  # caps belong to another endpoint: not ours to report
         if model in self._context_limits:
             return self._context_limits[model]
         if len(self._context_limits) == 1:  # single-model gateway: alias-proof
