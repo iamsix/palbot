@@ -137,7 +137,9 @@ class OpenAIProvider(LLMProvider):
                         return None
                     return await resp.json()
         except Exception as exc:  # unreachable gateway: keep old/empty cache
-            self.bot.logger.debug(f"glm context discovery failed ({url}): {exc}")
+            logger = getattr(getattr(self.bot, "logger", None), "debug", None)
+            if logger is not None:
+                logger(f"glm context discovery failed ({url}): {exc}")
             return None
 
     def model_catalog(self) -> list:

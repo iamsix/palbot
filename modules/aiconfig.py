@@ -246,7 +246,8 @@ def _fresh_panel(panel):
     """A new panel view reflecting current settings. V2 messages can't be
     patched in place, so anything that changes the data rebuilds the panel."""
     fresh = _PanelView(panel.cache, panel.guild_id, panel.channel_id,
-                       panel.settings, panel.server_scope)
+                       panel.settings, panel.server_scope,
+                       bot=getattr(panel, "bot", None))
     fresh.message = panel.message
     return fresh
 
@@ -378,7 +379,8 @@ class _MySettingsButton(discord.ui.Button):
             self.panel.guild_id, self.panel.channel_id, interaction.user.id)
         user_panel = _UserPanelView(
             self.panel.cache, self.panel.guild_id, self.panel.channel_id,
-            interaction.user.id, effective, is_admin=True)
+            interaction.user.id, effective, is_admin=True,
+            bot=getattr(self.panel, "bot", None))
         user_panel.message = self.panel.message
         await interaction.response.edit_message(view=user_panel)
 
@@ -668,18 +670,131 @@ class _AclButton(discord.ui.Button):
             _AclModal(self.panel, enforced, rules, interaction.guild))
 
 
+async def _discover_glm_models(bot, cache, guild_id, channel_id):
+    """Best-effort: the model catalog the configured GLM endpoint advertises.
+
+    Returns a list of raw /v1/models entries; empty when the endpoint is
+    unreachable or advertises nothing. Reuses the provider's discovery so the
+    picker and the context-cap logic stay in sync.
+    """
+    from modules.llm_providers import OpenAIProvider
+    base_url = await cache.get_setting(guild_id, channel_id, "glm_base_url")
+    api_key = (await cache.get_setting(guild_id, None, "glm_api_key")
+               or await cache.get_setting(guild_id, channel_id, "glm_api_key"))
+    provider = OpenAIProvider(bot, base_url=base_url, api_key=api_key)
+    await provider.refresh_context_limits(force=True)
+    return provider.model_catalog()
+
+
+def _model_option_desc(model):
+    """Short human description for a discovered-model select option (<=100)."""
+    bits = []
+    name = model.get("name")
+    if name and name != model.get("id"):
+        bits.append(str(name))
+    ctx = (model.get("context_length") or model.get("max_model_len")
+           or model.get("max_prompt_tokens"))
+    if ctx:
+        bits.append(f"{ctx:,} ctx")
+    if model.get("availability"):
+        bits.append(str(model["availability"]))
+    return _clip(" · ".join(bits), 100) if bits else None
+
+
+class _ModelPickerSelect(discord.ui.Select):
+    """One dropdown of the endpoint's advertised models; picking an entry
+    writes the bound GLM model setting (answer or compaction)."""
+
+    def __init__(self, panel, models, setting_key, placeholder):
+        self.panel = panel
+        self.setting_key = setting_key
+        current = panel.settings.get(setting_key)
+        options = []
+        for model in models[:25]:  # Discord caps a select at 25 options
+            model_id = model.get("id")
+            if not model_id:
+                continue
+            options.append(discord.SelectOption(
+                label=str(model_id)[:100], value=str(model_id),
+                description=_model_option_desc(model),
+                default=(model_id == current)))
+        super().__init__(custom_id=f"aiconfig_modelpick_{setting_key}",
+                         placeholder=placeholder, options=options,
+                         min_values=1, max_values=1)
+
+    async def callback(self, interaction: discord.Interaction):
+        value = self.values[0]
+        ok, err = await self.panel.cache.set_setting(
+            self.panel.guild_id, self.panel.scope_id, self.setting_key, value)
+        if not ok:
+            await interaction.response.send_message(f"❌ {err}", ephemeral=True)
+            return
+        self.panel.settings[self.setting_key] = value
+        await interaction.response.send_message(
+            _confirm_text(self.setting_key, value, self.panel.channel_id),
+            ephemeral=True)
+        await _refresh_panel_message(self.panel)
+
+
+class _ModelPickerView(discord.ui.LayoutView):
+    """Ephemeral picker: one dropdown per GLM model setting, both populated
+    from the endpoint's advertised catalog. Each writes its setting on pick."""
+
+    def __init__(self, panel, models):
+        super().__init__(timeout=600)
+        current = panel.settings.get("glm_model")
+        self.add_item(discord.ui.Container(
+            discord.ui.TextDisplay("🔎 Pick a GLM model"),
+            discord.ui.TextDisplay(
+                "From the configured endpoint's catalog. Current answer "
+                f"model: `{current or 'unset'}`"),
+            discord.ui.ActionRow(_ModelPickerSelect(
+                panel, models, "glm_model", "Answer model…")),
+            discord.ui.ActionRow(_ModelPickerSelect(
+                panel, models, "glm_compact_model", "Compaction model…")),
+            accent_color=_ACCENT_IDENTITY))
+
+
+class _ModelPickerButton(discord.ui.Button):
+    """Opens the model picker: discovers the endpoint's catalog, then offers a
+    dropdown of the real models. Deferred first so discovery latency can't blow
+    the interaction window."""
+
+    def __init__(self, panel):
+        super().__init__(label="🔎 Pick model…",
+                         style=discord.ButtonStyle.secondary,
+                         custom_id="aiconfig_model_picker")
+        self.panel = panel
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        models = await _discover_glm_models(
+            getattr(self.panel, "bot", None), self.panel.cache,
+            self.panel.guild_id, self.panel.channel_id)
+        if not models:
+            await interaction.followup.send(
+                "🔎 The configured GLM endpoint didn't advertise a model "
+                "catalog. Check `glm_base_url` / `glm_api_key`, or set the "
+                "model in the GLM model group.", ephemeral=True)
+            return
+        await interaction.followup.send(
+            view=_ModelPickerView(self.panel, models), ephemeral=True)
+
+
 class _PanelView(discord.ui.LayoutView):
     """The /aiconfig panel: one Components V2 message. Container 1 = identity
     + scope + the two one-tap toggles; Container 2 = the zero-click values
     table; Container 3 = the settings select and the two modal entry points."""
 
-    def __init__(self, cache, guild_id, channel_id, settings, server_scope=False):
+    def __init__(self, cache, guild_id, channel_id, settings, server_scope=False,
+                 bot=None):
         super().__init__(timeout=600)
         self.cache = cache
         self.guild_id = guild_id
         self.channel_id = channel_id
         self.settings = settings
         self.server_scope = server_scope
+        self.bot = bot  # for the model-picker discovery; may be None in tests
         self.message = None  # set by the /aiconfig command for live refresh
         self._build()
 
@@ -700,9 +815,11 @@ class _PanelView(discord.ui.LayoutView):
         self.settings_select = _SettingsSelect(self)
         self.tools_button = _ToolsButton(self)
         self.acl_button = _AclButton(self)
+        self.model_button = _ModelPickerButton(self)
         edit = discord.ui.Container(
             discord.ui.ActionRow(self.settings_select),
-            discord.ui.ActionRow(self.tools_button, self.acl_button),
+            discord.ui.ActionRow(self.tools_button, self.acl_button,
+                                 self.model_button),
             accent_color=_ACCENT_IDENTITY)
         self.add_item(identity)
         self.add_item(discord.ui.Separator())
@@ -801,7 +918,7 @@ class _BackToAdminButton(discord.ui.Button):
             self.panel.guild_id, self.panel.channel_id)
         admin_panel = _PanelView(
             self.panel.cache, self.panel.guild_id, self.panel.channel_id,
-            settings)
+            settings, bot=getattr(self.panel, "bot", None))
         await admin_panel.refresh_acl_button()
         admin_panel.message = self.panel.message
         await interaction.response.edit_message(view=admin_panel)
@@ -892,7 +1009,7 @@ class _UserPanelView(discord.ui.LayoutView):
     here ever mutates the shared channel or server settings (issue #295)."""
 
     def __init__(self, cache, guild_id, channel_id, user_id, effective,
-                 is_admin=False):
+                  is_admin=False, bot=None):
         super().__init__(timeout=600)
         self.cache = cache
         self.guild_id = guild_id
@@ -900,6 +1017,7 @@ class _UserPanelView(discord.ui.LayoutView):
         self.user_id = user_id
         self.effective = effective
         self.is_admin = is_admin
+        self.bot = bot
         self.message = None
         self.toggles = []
         self._build()
@@ -960,7 +1078,8 @@ class AIConfig(commands.Cog):
                 settings = await self.ai_cache.get_all_settings(interaction.guild.id,
                                                                 interaction.channel.id)
                 view = _PanelView(self.ai_cache, interaction.guild.id,
-                                  interaction.channel.id, settings)
+                                  interaction.channel.id, settings,
+                                  bot=self.bot)
                 await view.refresh_acl_button()
                 # response.send_message returns an InteractionCallbackResponse (no
                 # .edit), so defer and send via followup to hold a real Message we

@@ -11,14 +11,16 @@ from discord.ext import commands
 
 from modules.ai_cache import AICache, SETTINGS_SPEC
 from modules.aiconfig import (AIConfig, _AclModal, _BackToAdminButton, _GROUPS,
-                              _GroupModal, _HUMAN_LABELS, _MySettingsButton,
-                              _PanelView, _ScopeButton, _ToggleButton,
-                              _ToolsModal, _TOGGLES, _TOOL_SUMMARIES,
-                              _UserPanelView, _UserResetButton,
+                              _GroupModal, _HUMAN_LABELS, _ModelPickerButton,
+                              _ModelPickerSelect, _ModelPickerView,
+                              _MySettingsButton, _PanelView, _ScopeButton,
+                              _ToggleButton, _ToolsModal, _TOGGLES,
+                              _TOOL_SUMMARIES, _UserPanelView, _UserResetButton,
                               _UserToggleButton, _UserToolsButton,
                               _UserToolsModal, _USER_TOGGLES, _clip,
-                              _field_placeholder, _fmt_current,
-                              _glm_settings_autocomplete, _settings_autocomplete,
+                              _discover_glm_models, _field_placeholder,
+                              _fmt_current, _glm_settings_autocomplete,
+                              _model_option_desc, _settings_autocomplete,
                               _values_table)
 from modules.copilot import _GLM_TOOLS
 
@@ -185,9 +187,9 @@ class PanelViewTests(unittest.IsolatedAsyncioTestCase):
                    if isinstance(i, discord.ui.Button)]
         selects = [i for i in panel.walk_children()
                    if isinstance(i, discord.ui.Select)]
-        # 1 scope + 2 toggles + my-settings + tools entry + ACL entry; the
-        # nine-ish groups live in the single settings select, not as buttons.
-        self.assertEqual(len(buttons), 6)
+        # 1 scope + 2 toggles + my-settings + tools entry + ACL entry + model
+        # picker; the nine-ish groups live in the single settings select.
+        self.assertEqual(len(buttons), 7)
         self.assertEqual(len(selects), 1)
         self.assertEqual(panel.scope_id, 11)
 
@@ -801,6 +803,96 @@ class AiconfigRoutingTests(unittest.IsolatedAsyncioTestCase):
         msg = interaction.response.send_message.await_args.args[0]
         self.assertIn("🔒", msg)
         interaction.followup.send.assert_not_awaited()
+
+
+class ModelPickerTests(unittest.IsolatedAsyncioTestCase):
+    """The /aiconfig model picker: discovery feeds a dropdown of the real
+    endpoint models, and each dropdown writes its GLM model setting."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cache = AICache(os.path.join(self.tmp.name, "logs"))
+
+        async def _cleanup():
+            await self.cache.close()
+            self.tmp.cleanup()
+
+        self.addAsyncCleanup(_cleanup)
+
+    async def _panel(self):
+        settings = await self.cache.get_all_settings(1, 11)
+        return _PanelView(self.cache, 1, 11, settings)
+
+    def test_model_option_desc_joins_metadata(self):
+        desc = _model_option_desc({"id": "m", "name": "Model M",
+                                   "context_length": 262144,
+                                   "availability": "available"})
+        self.assertIn("Model M", desc)
+        self.assertIn("262,144 ctx", desc)
+        self.assertIn("available", desc)
+        self.assertLessEqual(len(desc), 100)
+
+    def test_model_option_desc_none_when_bare(self):
+        self.assertIsNone(_model_option_desc({"id": "m"}))
+
+    async def test_discover_glm_models_returns_catalog(self):
+        fake = Mock()
+        fake.refresh_context_limits = AsyncMock()
+        fake.model_catalog = Mock(return_value=[{"id": "m1"}])
+        with patch("modules.llm_providers.OpenAIProvider",
+                   return_value=fake) as cls:
+            models = await _discover_glm_models(None, self.cache, 1, 11)
+        self.assertEqual(models, [{"id": "m1"}])
+        fake.refresh_context_limits.assert_awaited_once_with(force=True)
+        # The configured endpoint is what gets probed.
+        self.assertEqual(cls.call_args.kwargs["base_url"],
+                         "https://llm.00id.net/v1")
+
+    async def test_picker_select_options_mirror_catalog(self):
+        panel = await self._panel()
+        await self.cache.set_setting(1, 11, "glm_model", "m2")
+        panel.settings["glm_model"] = "m2"
+        sel = _ModelPickerSelect(panel, [{"id": "m1"}, {"id": "m2"}],
+                                 "glm_model", "pick")
+        self.assertEqual([o.value for o in sel.options], ["m1", "m2"])
+        # The currently-set model is pre-selected in the dropdown.
+        self.assertTrue(next(o for o in sel.options if o.value == "m2").default)
+
+    async def test_picker_select_writes_setting(self):
+        panel = await self._panel()
+        sel = _ModelPickerSelect(panel, [{"id": "m1"}, {"id": "m2"}],
+                                 "glm_model", "pick")
+        sel._values = ["m2"]
+        interaction = mock_interaction()
+        await sel.callback(interaction)
+        self.assertEqual(await self.cache.get_setting(1, 11, "glm_model"), "m2")
+        self.assertIn("glm_model",
+                      interaction.response.send_message.await_args.args[0])
+
+    async def test_picker_button_defers_then_sends_view(self):
+        panel = await self._panel()
+        btn = _ModelPickerButton(panel)
+        interaction = mock_interaction()
+        interaction.response.defer = AsyncMock()
+        with patch("modules.aiconfig._discover_glm_models",
+                   AsyncMock(return_value=[{"id": "m1"}])):
+            await btn.callback(interaction)
+        interaction.response.defer.assert_awaited_once()
+        view = interaction.followup.send.await_args.kwargs["view"]
+        self.assertIsInstance(view, _ModelPickerView)
+
+    async def test_picker_button_empty_catalog_falls_back_to_text(self):
+        panel = await self._panel()
+        btn = _ModelPickerButton(panel)
+        interaction = mock_interaction()
+        interaction.response.defer = AsyncMock()
+        with patch("modules.aiconfig._discover_glm_models",
+                   AsyncMock(return_value=[])):
+            await btn.callback(interaction)
+        interaction.response.defer.assert_awaited_once()
+        msg = interaction.followup.send.await_args.args[0]
+        self.assertIn("didn't advertise", msg)
+        self.assertNotIn("view", interaction.followup.send.await_args.kwargs)
 
 
 if __name__ == "__main__":
