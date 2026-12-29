@@ -710,10 +710,10 @@ class _ModelPickerSelect(discord.ui.Select):
         self.setting_key = setting_key
         current = panel.settings.get(setting_key)
         options = []
-        for model in models[:25]:  # Discord caps a select at 25 options
-            model_id = model.get("id")
-            if not model_id:
-                continue
+        # Entries without an id are unusable, so filter before the cap —
+        # Discord caps a select at 25 options.
+        for model in [m for m in models if m.get("id")][:25]:
+            model_id = model["id"]
             options.append(discord.SelectOption(
                 label=str(model_id)[:100], value=str(model_id),
                 description=_model_option_desc(model),
@@ -730,8 +730,10 @@ class _ModelPickerSelect(discord.ui.Select):
             await interaction.response.send_message(f"❌ {err}", ephemeral=True)
             return
         self.panel.settings[self.setting_key] = value
+        # Confirm against the scope the write actually used (scope_id is
+        # None in server scope), not the channel the panel was opened in.
         await interaction.response.send_message(
-            _confirm_text(self.setting_key, value, self.panel.channel_id),
+            _confirm_text(self.setting_key, value, self.panel.scope_id),
             ephemeral=True)
         await _refresh_panel_message(self.panel)
 
@@ -768,10 +770,21 @@ class _ModelPickerButton(discord.ui.Button):
 
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
-        models = await _discover_glm_models(
-            getattr(self.panel, "bot", None), self.panel.cache,
-            self.panel.guild_id, self.panel.channel_id)
-        if not models:
+        try:
+            models = await _discover_glm_models(
+                getattr(self.panel, "bot", None), self.panel.cache,
+                self.panel.guild_id, self.panel.channel_id)
+        except Exception:
+            # The interaction is already deferred, so it must still be
+            # answered — never leave the user with a hanging spinner.
+            logger = getattr(getattr(self.panel, "bot", None), "logger", None)
+            if logger is not None:
+                logger.exception("model picker discovery failed")
+            await interaction.followup.send(
+                "🔎 Model discovery failed — check the bot logs.",
+                ephemeral=True)
+            return
+        if not models or not any(m.get("id") for m in models):
             await interaction.followup.send(
                 "🔎 The configured GLM endpoint didn't advertise a model "
                 "catalog. Check `glm_base_url` / `glm_api_key`, or set the "
@@ -784,7 +797,8 @@ class _ModelPickerButton(discord.ui.Button):
 class _PanelView(discord.ui.LayoutView):
     """The /aiconfig panel: one Components V2 message. Container 1 = identity
     + scope + the two one-tap toggles; Container 2 = the zero-click values
-    table; Container 3 = the settings select and the two modal entry points."""
+    table; Container 3 = the settings select, the modal entry points, and the
+    model picker."""
 
     def __init__(self, cache, guild_id, channel_id, settings, server_scope=False,
                  bot=None):

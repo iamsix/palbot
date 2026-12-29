@@ -19,8 +19,8 @@ from modules.aiconfig import (AIConfig, _AclModal, _BackToAdminButton, _GROUPS,
                               _UserToggleButton, _UserToolsButton,
                               _UserToolsModal, _USER_TOGGLES, _clip,
                               _discover_glm_models, _field_placeholder,
-                              _fmt_current, _glm_settings_autocomplete,
-                              _model_option_desc, _settings_autocomplete,
+                              _fmt_current, _fresh_panel,
+                              _glm_settings_autocomplete, _model_option_desc, _settings_autocomplete,
                               _values_table)
 from modules.copilot import _GLM_TOOLS
 
@@ -819,9 +819,9 @@ class ModelPickerTests(unittest.IsolatedAsyncioTestCase):
 
         self.addAsyncCleanup(_cleanup)
 
-    async def _panel(self):
+    async def _panel(self, **kwargs):
         settings = await self.cache.get_all_settings(1, 11)
-        return _PanelView(self.cache, 1, 11, settings)
+        return _PanelView(self.cache, 1, 11, settings, **kwargs)
 
     def test_model_option_desc_joins_metadata(self):
         desc = _model_option_desc({"id": "m", "name": "Model M",
@@ -893,6 +893,85 @@ class ModelPickerTests(unittest.IsolatedAsyncioTestCase):
         msg = interaction.followup.send.await_args.args[0]
         self.assertIn("didn't advertise", msg)
         self.assertNotIn("view", interaction.followup.send.await_args.kwargs)
+
+    async def test_picker_button_catalog_without_ids_falls_back_to_text(self):
+        # Entries with no usable id can't fill a dropdown; the picker must
+        # degrade to the text hint rather than send an empty select.
+        panel = await self._panel()
+        btn = _ModelPickerButton(panel)
+        interaction = mock_interaction()
+        interaction.response.defer = AsyncMock()
+        with patch("modules.aiconfig._discover_glm_models",
+                   AsyncMock(return_value=[{"name": "no id"}])):
+            await btn.callback(interaction)
+        msg = interaction.followup.send.await_args.args[0]
+        self.assertIn("didn't advertise", msg)
+        self.assertNotIn("view", interaction.followup.send.await_args.kwargs)
+
+    async def test_picker_button_discovery_error_still_answers(self):
+        # The interaction is deferred before discovery, so a discovery
+        # crash must still produce a followup — never a hanging spinner.
+        panel = await self._panel()
+        btn = _ModelPickerButton(panel)
+        interaction = mock_interaction()
+        interaction.response.defer = AsyncMock()
+        with patch("modules.aiconfig._discover_glm_models",
+                   AsyncMock(side_effect=RuntimeError("boom"))):
+            await btn.callback(interaction)
+        interaction.response.defer.assert_awaited_once()
+        msg = interaction.followup.send.await_args.args[0]
+        self.assertIn("failed", msg)
+        self.assertNotIn("view", interaction.followup.send.await_args.kwargs)
+
+    async def test_picker_select_skips_idless_entries_and_caps_at_25(self):
+        panel = await self._panel()
+        models = [{"id": None}] + [{"id": f"m{i}"} for i in range(30)]
+        sel = _ModelPickerSelect(panel, models, "glm_model", "pick")
+        values = [o.value for o in sel.options]
+        # The idless entry must not eat one of the 25 option slots.
+        self.assertEqual(len(values), 25)
+        self.assertEqual(values[0], "m0")
+        self.assertEqual(values[-1], "m24")
+
+    async def test_picker_select_server_scope_confirms_server(self):
+        # In server scope the write goes guild-wide (scope_id is None), so
+        # the confirmation must say "server" — not name the channel.
+        panel = await self._panel()
+        panel.server_scope = True
+        sel = _ModelPickerSelect(panel, [{"id": "m1"}], "glm_model", "pick")
+        sel._values = ["m1"]
+        interaction = mock_interaction()
+        await sel.callback(interaction)
+        self.assertEqual(
+            await self.cache.get_setting(1, None, "glm_model"), "m1")
+        msg = interaction.response.send_message.await_args.args[0]
+        self.assertIn("server", msg)
+        self.assertNotIn("<#11>", msg)
+
+    async def test_bot_survives_panel_rebuild_paths(self):
+        # The picker needs the bot on every rebuilt panel: _fresh_panel and
+        # the admin-panel round trip (admin -> my settings -> back) must all
+        # carry it through, or discovery silently loses its bot.
+        sentinel = object()
+        panel = await self._panel(bot=sentinel)
+        self.assertIs(_fresh_panel(panel).bot, sentinel)
+
+        interaction = mock_interaction()
+        interaction.user.id = 99
+        my_settings = next(i for i in panel.walk_children()
+                           if isinstance(i, _MySettingsButton))
+        await my_settings.callback(interaction)
+        user_panel = interaction.response.edit_message.await_args.kwargs["view"]
+        self.assertIsInstance(user_panel, _UserPanelView)
+        self.assertIs(user_panel.bot, sentinel)
+
+        back_interaction = mock_interaction()
+        back = next(i for i in user_panel.walk_children()
+                    if isinstance(i, _BackToAdminButton))
+        await back.callback(back_interaction)
+        admin_panel = back_interaction.response.edit_message.await_args.kwargs["view"]
+        self.assertIsInstance(admin_panel, _PanelView)
+        self.assertIs(admin_panel.bot, sentinel)
 
 
 if __name__ == "__main__":
