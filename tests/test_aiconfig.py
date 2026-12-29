@@ -19,7 +19,7 @@ from modules.aiconfig import (AIConfig, _AclModal, _BackToAdminButton, _GROUPS,
                               _UserToggleButton, _UserToolsButton,
                               _UserToolsModal, _USER_TOGGLES, _clip,
                               _discover_glm_models, _field_placeholder,
-                              _fmt_current, _fresh_panel,
+                              _fmt_current, _fresh_panel, _refresh_panel_message,
                               _glm_settings_autocomplete, _model_option_desc, _settings_autocomplete,
                               _values_table)
 from modules.copilot import _GLM_TOOLS
@@ -854,15 +854,15 @@ class ModelPickerTests(unittest.IsolatedAsyncioTestCase):
         panel.settings["glm_model"] = "m2"
         sel = _ModelPickerSelect(panel, [{"id": "m1"}, {"id": "m2"}],
                                  "glm_model", "pick")
-        self.assertEqual([o.value for o in sel.options], ["m1", "m2"])
+        self.assertEqual([o.value for o in sel.options], ["m0", "m1"])
         # The currently-set model is pre-selected in the dropdown.
-        self.assertTrue(next(o for o in sel.options if o.value == "m2").default)
+        self.assertTrue(next(o for o in sel.options if o.value == "m1").default)
 
     async def test_picker_select_writes_setting(self):
         panel = await self._panel()
         sel = _ModelPickerSelect(panel, [{"id": "m1"}, {"id": "m2"}],
                                  "glm_model", "pick")
-        sel._values = ["m2"]
+        sel._values = ["m1"]  # token for "m2"
         interaction = mock_interaction()
         await sel.callback(interaction)
         self.assertEqual(await self.cache.get_setting(1, 11, "glm_model"), "m2")
@@ -939,7 +939,7 @@ class ModelPickerTests(unittest.IsolatedAsyncioTestCase):
         panel = await self._panel()
         panel.server_scope = True
         sel = _ModelPickerSelect(panel, [{"id": "m1"}], "glm_model", "pick")
-        sel._values = ["m1"]
+        sel._values = ["m0"]
         interaction = mock_interaction()
         await sel.callback(interaction)
         self.assertEqual(
@@ -947,6 +947,109 @@ class ModelPickerTests(unittest.IsolatedAsyncioTestCase):
         msg = interaction.response.send_message.await_args.args[0]
         self.assertIn("server", msg)
         self.assertNotIn("<#11>", msg)
+
+    async def test_picker_select_long_id_uses_short_token(self):
+        # A model id over Discord's 100-char option-value limit must not
+        # break the picker: the option carries a short token, and the
+        # callback writes the full id.
+        long_id = "model-" + "x" * 150
+        panel = await self._panel()
+        sel = _ModelPickerSelect(panel, [{"id": long_id}], "glm_model", "pick")
+        self.assertLessEqual(len(sel.options[0].value), 100)
+        self.assertLessEqual(len(sel.options[0].label), 100)
+        self.assertNotEqual(sel.options[0].value, long_id)
+        sel._values = [sel.options[0].value]
+        interaction = mock_interaction()
+        await sel.callback(interaction)
+        self.assertEqual(await self.cache.get_setting(1, 11, "glm_model"),
+                         long_id)
+
+    async def test_picker_select_unknown_token_writes_nothing(self):
+        panel = await self._panel()
+        sel = _ModelPickerSelect(panel, [{"id": "m1"}], "glm_model", "pick")
+        await self.cache.set_setting(1, 11, "glm_model", "sentinel")
+        sel._values = ["bogus"]
+        interaction = mock_interaction()
+        await sel.callback(interaction)
+        self.assertEqual(await self.cache.get_setting(1, 11, "glm_model"), "sentinel")
+        self.assertIn("no longer valid",
+                      interaction.response.send_message.await_args.args[0])
+
+    async def test_picker_button_discovers_from_scope(self):
+        # Server scope must discover from the server default (scope_id
+        # None), not from a channel override.
+        panel = await self._panel()
+        panel.server_scope = True
+        btn = _ModelPickerButton(panel)
+        interaction = mock_interaction()
+        interaction.response.defer = AsyncMock()
+        with patch("modules.aiconfig._discover_glm_models",
+                   AsyncMock(return_value=[{"id": "m1"}])) as discover:
+            await btn.callback(interaction)
+        self.assertIsNone(discover.await_args.args[3])
+
+    async def test_panel_refresh_invalidates_open_picker(self):
+        # A rebuilt panel may have a different scope; an open picker bound
+        # to the old panel must be disabled rather than write stale scope.
+        panel = await self._panel()
+        panel.message = Mock()
+        panel.message.edit = AsyncMock()
+        view = _ModelPickerView(panel, [{"id": "m1"}])
+        panel._picker_views.append(view)
+        await _refresh_panel_message(panel)
+        panel.message.edit.assert_awaited_once()
+        selects = [i for i in view.walk_children()
+                   if isinstance(i, _ModelPickerSelect)]
+        self.assertEqual(len(selects), 2)
+        self.assertTrue(all(s.disabled for s in selects))
+
+    async def test_scope_flip_invalidates_open_picker(self):
+        # A picker discovered against the channel endpoint must not write
+        # after the panel flips to server-wide scope.
+        panel = await self._panel()
+        view = _ModelPickerView(panel, [{"id": "m1"}])
+        panel._picker_views.append(view)
+        scope_btn = next(i for i in panel.walk_children()
+                         if isinstance(i, _ScopeButton))
+        interaction = mock_interaction()
+        await scope_btn.callback(interaction)
+        self.assertIsNone(panel.scope_id)
+        selects = [i for i in view.walk_children()
+                   if isinstance(i, _ModelPickerSelect)]
+        self.assertTrue(all(s.disabled for s in selects))
+
+    async def test_picker_pick_keeps_sibling_select_enabled(self):
+        # Picking one model refreshes the panel, but the sibling dropdown
+        # in the same picker is still bound to the same panel and scope.
+        panel = await self._panel()
+        panel.message = Mock()
+        panel.message.edit = AsyncMock()
+        view = _ModelPickerView(panel, [{"id": "m1"}, {"id": "m2"}])
+        panel._picker_views.append(view)
+        selects = [i for i in view.walk_children()
+                   if isinstance(i, _ModelPickerSelect)]
+        self.assertEqual(len(selects), 2)
+        selects[0]._values = ["m0"]
+        interaction = mock_interaction()
+        await selects[0].callback(interaction)
+        self.assertEqual(await self.cache.get_setting(1, 11, "glm_model"), "m1")
+        self.assertFalse(selects[1].disabled)
+        self.assertIn(view, panel._picker_views)
+
+    async def test_picker_confirmation_disables_mentions(self):
+        # The confirmation echoes an endpoint-supplied model id; it must
+        # never be able to ping @everyone or a user/role.
+        panel = await self._panel()
+        sel = _ModelPickerSelect(panel, [{"id": "@everyone"}], "glm_model",
+                                 "pick")
+        sel._values = ["m0"]
+        interaction = mock_interaction()
+        await sel.callback(interaction)
+        mentions = interaction.response.send_message.await_args.kwargs[
+            "allowed_mentions"]
+        self.assertFalse(mentions.everyone)
+        self.assertFalse(mentions.users)
+        self.assertFalse(mentions.roles)
 
     async def test_bot_survives_panel_rebuild_paths(self):
         # The picker needs the bot on every rebuilt panel: _fresh_panel and
