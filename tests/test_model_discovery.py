@@ -109,6 +109,35 @@ class ModelCatalogTests(unittest.IsolatedAsyncioTestCase):
         await provider.refresh_context_limits(force=False)
         self.assertEqual(provider.context_caps(), {})
 
+    async def test_malformed_models_json_keeps_stale_catalog(self):
+        # A gateway returning a JSON array or string (buggy or hostile)
+        # must not crash discovery or wipe the cached catalog.
+        provider = OpenAIProvider(Mock())
+        provider._model_catalog = [{"id": "old"}]
+        provider._model_catalog_url = provider.base_url
+        provider._get_gateway_json = AsyncMock(side_effect=[[], {}])
+        await provider.refresh_context_limits(force=True)
+        self.assertEqual(provider.model_catalog(), [{"id": "old"}])
+        provider._get_gateway_json = AsyncMock(side_effect=["junk", {}])
+        await provider.refresh_context_limits(force=True)
+        self.assertEqual(provider.model_catalog(), [{"id": "old"}])
+
+    async def test_successful_empty_refresh_clears_caps(self):
+        # Both endpoints answering successfully with nothing advertised
+        # means the previous caps are stale, not merely unrefreshed.
+        provider = OpenAIProvider(Mock())
+        provider._get_gateway_json = AsyncMock(side_effect=[
+            {"data": [{"id": "m", "context_length": 100000}]},
+            {},
+            {"data": []},
+            {},
+        ])
+        await provider.refresh_context_limits(force=True)
+        self.assertIsNotNone(provider.context_limit_for("m"))
+        await provider.refresh_context_limits(force=True)
+        self.assertIsNone(provider.context_limit_for("m"))
+        self.assertEqual(provider.context_caps(), {})
+
     def test_repr_does_not_crash(self):
         # Regression: __repr__ used to reference a nonexistent attribute.
         provider = OpenAIProvider(Mock())

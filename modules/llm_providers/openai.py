@@ -99,29 +99,42 @@ class OpenAIProvider(LLMProvider):
         if (not force and self._context_limits
                 and self._context_limits_url == base_url
                 and now - self._context_fetched_at < CONTEXT_CACHE_TTL_S):
-            return self._context_limits
+            return self.context_caps()
         # /props lives at the server root; the configured base_url ends in /v1.
         props_root = base_url[:-3] if base_url.endswith("/v1") else base_url
         data = await self._get_gateway_json(f"{base_url}/models")
         entries = []
-        if data is not None:
+        models_ok = isinstance(data, dict)
+        if models_ok:
             # A successful response replaces the catalog even when empty: a
             # gateway that removed all its models must not keep advertising
-            # the old list. Only a failed request keeps the stale cache.
-            entries = [e for e in (data.get("data") or []) if isinstance(e, dict)]
+            # the old list. Only a failed (None) or malformed response keeps
+            # the stale cache.
+            raw = data.get("data")
+            entries = [e for e in (raw if isinstance(raw, list) else [])
+                       if isinstance(e, dict)]
             self._model_catalog = entries
             self._model_catalog_url = base_url
         caps = _context_caps_from_models(entries)
+        props_ok = False
         if not caps:
             # llama.cpp servers carry no context metadata on /v1/models;
             # their /props advertises the served n_ctx.
-            props = await self._get_gateway_json(f"{props_root}/props") or {}
-            caps = _caps_from_props_payload(props)
+            props = await self._get_gateway_json(f"{props_root}/props")
+            props_ok = isinstance(props, dict)
+            if props_ok:
+                caps = _caps_from_props_payload(props)
         if caps:
             self._context_limits = caps
             self._context_limits_url = base_url
             self._context_fetched_at = now
-        return self._context_limits
+        elif models_ok and props_ok:
+            # Both endpoints answered successfully and advertise no caps:
+            # the previous caps are stale, not merely unrefreshed.
+            self._context_limits = {}
+            self._context_limits_url = ""
+            self._context_fetched_at = 0.0
+        return self.context_caps()
 
     async def _get_gateway_json(self, url: str):
         """GET a gateway endpoint; None on any failure (discovery is best-effort)."""
@@ -137,7 +150,9 @@ class OpenAIProvider(LLMProvider):
                         return None
                     return await resp.json()
         except Exception as exc:  # unreachable gateway: keep old/empty cache
-            self.bot.logger.debug(f"glm context discovery failed ({url}): {exc}")
+            logger = getattr(getattr(self.bot, "logger", None), "debug", None)
+            if logger is not None:
+                logger(f"glm context discovery failed ({url}): {exc}")
             return None
 
     def model_catalog(self) -> list:
