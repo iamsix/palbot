@@ -253,6 +253,48 @@ def _fresh_panel(panel):
     return fresh
 
 
+def _disable_picker_views(panel, exclude=None):
+    """Synchronously disable and stop picker views bound to a panel.
+
+    No awaits: every non-excluded view is disabled and stopped before
+    the caller awaits anything, so no picker can dispatch while message
+    edits are in flight. Returns the stale views whose messages still
+    need a (best-effort) edit; the excluded view, if any, stays in
+    ``panel._picker_views`` for the caller to re-home.
+    """
+    stale = []
+    remaining = []
+    for view in list(getattr(panel, "_picker_views", [])):
+        if view is exclude:
+            remaining.append(view)
+            continue
+        stale.append(view)
+        for item in view.walk_children():
+            if isinstance(item, _ModelPickerSelect):
+                item.disabled = True
+        view.stop()
+    if hasattr(panel, "_picker_views"):
+        panel._picker_views = remaining
+    return stale
+
+
+async def _edit_disabled_picker_views(views):
+    """Re-send disabled picker messages so the disabled state is visible.
+
+    Best-effort only: discord.py View does not track its message, so the
+    button callback captures the followup message on the view, and the
+    local disabled flags plus view.stop() already prevent dispatch, so
+    a failed edit must not abort the panel rebuild.
+    """
+    for view in views:
+        message = getattr(view, "message", None)
+        if message is not None and hasattr(message, "edit"):
+            try:
+                await message.edit(view=view)
+            except Exception:
+                pass
+
+
 async def _invalidate_picker_views(panel, exclude=None):
     """Disable picker views bound to a panel that is being rebuilt.
 
@@ -262,31 +304,10 @@ async def _invalidate_picker_views(panel, exclude=None):
     picker write to a stale scope; reopening from the fresh panel binds
     to the current one. The view that just handled an interaction is
     excluded: its sibling dropdown is still bound to the same panel and
-    scope, so it may keep working.
+    scope, so it may keep working. All views are disabled and stopped
+    before any message edit is awaited.
     """
-    remaining = []
-    for view in getattr(panel, "_picker_views", []):
-        if view is exclude:
-            remaining.append(view)
-            continue
-        for item in view.walk_children():
-            if isinstance(item, _ModelPickerSelect):
-                item.disabled = True
-        # Re-send the ephemeral picker message so the disabled state is
-        # visible: discord.py View does not track its message, so the
-        # button callback captures the followup message on the view.
-        # Best-effort only: the local disabled flags and view.stop()
-        # already prevent dispatch, so a failed edit must not abort the
-        # panel rebuild.
-        message = getattr(view, "message", None)
-        if message is not None and hasattr(message, "edit"):
-            try:
-                await message.edit(view=view)
-            except Exception:
-                pass
-        view.stop()
-    if hasattr(panel, "_picker_views"):
-        panel._picker_views = remaining
+    await _edit_disabled_picker_views(_disable_picker_views(panel, exclude))
 
 
 def _rehome_picker_view(view, old_panel, fresh_panel):
@@ -315,10 +336,24 @@ async def _refresh_panel_message(panel, exclude_view=None):
         return
     fresh = _fresh_panel(panel)
     await fresh.refresh_acl_button()
-    await panel.message.edit(view=fresh)
-    await _invalidate_picker_views(panel, exclude=exclude_view)
+    # Disable stale pickers and re-home the survivor synchronously, before
+    # the fresh panel is published or any picker message is edited: a
+    # scope flip on the displayed panel must already find the survivor
+    # in fresh._picker_views, and stale pickers must be undispatchable
+    # while edits are in flight.
+    stale = _disable_picker_views(panel, exclude=exclude_view)
     if exclude_view is not None:
         _rehome_picker_view(exclude_view, panel, fresh)
+    try:
+        await panel.message.edit(view=fresh)
+    except Exception:
+        # Publishing failed, so the old panel is still on display: put
+        # the survivor back on it rather than leave it bound to an
+        # unpublished fresh panel.
+        if exclude_view is not None:
+            _rehome_picker_view(exclude_view, fresh, panel)
+        raise
+    await _edit_disabled_picker_views(stale)
 
 
 class _GroupModal(discord.ui.Modal):
@@ -418,12 +453,18 @@ class _ScopeButton(discord.ui.Button):
         self.label = self._label(self.panel)
 
     async def callback(self, interaction: discord.Interaction):
+        # Acknowledge first: invalidation awaits an HTTP edit per open
+        # picker, and a slow edit must not blow the three-second window
+        # for this interaction. The original message is then edited
+        # after invalidation, via edit_original_response (the deferred
+        # response can no longer be answered with response.edit_message).
+        await interaction.response.defer()
         self.panel.server_scope = not self.panel.server_scope
         self._refresh()
         # Open pickers were discovered against the old scope's endpoint;
         # they must not write to the new scope.
         await _invalidate_picker_views(self.panel)
-        await interaction.response.edit_message(view=self.panel)
+        await interaction.edit_original_response(view=self.panel)
 
 
 class _MySettingsButton(discord.ui.Button):

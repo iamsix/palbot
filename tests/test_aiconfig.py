@@ -213,11 +213,16 @@ class PanelViewTests(unittest.IsolatedAsyncioTestCase):
         scope_btn = next(i for i in panel.walk_children()
                          if isinstance(i, _ScopeButton))
         interaction = mock_interaction()
+        interaction.response.defer = AsyncMock()
+        interaction.edit_original_response = AsyncMock()
         await scope_btn.callback(interaction)
         self.assertTrue(panel.server_scope)
         self.assertIsNone(panel.scope_id)
         self.assertIn("server-wide", scope_btn.label)
-        interaction.response.edit_message.assert_awaited_once()
+        interaction.response.defer.assert_awaited_once()
+        interaction.edit_original_response.assert_awaited_once_with(
+            view=panel)
+        interaction.response.edit_message.assert_not_awaited()
 
     async def test_toggle_button_flips_setting_and_colour(self):
         # Build the panel with debug already on so the toggle's colour reflects
@@ -1174,6 +1179,123 @@ class ModelPickerTests(unittest.IsolatedAsyncioTestCase):
                    if isinstance(i, _ModelPickerSelect)]
         self.assertTrue(all(s.disabled for s in selects))
 
+    async def test_invalidation_disables_all_before_first_picker_edit(self):
+        # With two open pickers, awaiting the first message edit must not
+        # leave the second picker dispatchable: every view is disabled
+        # and unregistered before any edit is awaited.
+        panel = await self._panel()
+        panel.message = Mock()
+        panel.message.edit = AsyncMock()
+        first = _ModelPickerView(panel, [{"id": "m1"}])
+        second = _ModelPickerView(panel, [{"id": "m1"}])
+        snapshots = []
+
+        async def first_edit(*args, **kwargs):
+            snapshots.append({
+                "second_disabled": all(
+                    s.disabled for s in second.walk_children()
+                    if isinstance(s, _ModelPickerSelect)),
+                "panel_views": list(panel._picker_views),
+            })
+
+        first.message = Mock()
+        first.message.edit = AsyncMock(side_effect=first_edit)
+        second.message = Mock()
+        second.message.edit = AsyncMock()
+        panel._picker_views.extend([first, second])
+        await _refresh_panel_message(panel)
+        self.assertEqual(len(snapshots), 1)
+        self.assertTrue(snapshots[0]["second_disabled"])
+        self.assertEqual(snapshots[0]["panel_views"], [])
+        first.message.edit.assert_awaited_once()
+        second.message.edit.assert_awaited_once()
+
+    async def test_refresh_registers_survivor_before_publishing(self):
+        # At the moment the fresh panel is published, the surviving
+        # picker must already be registered on it and bound to it, and
+        # stale pickers must already be disabled.
+        panel = await self._panel()
+        panel.message = Mock()
+        survivor = _ModelPickerView(panel, [{"id": "m1"}])
+        stale = _ModelPickerView(panel, [{"id": "m1"}])
+        stale.message = Mock()
+        stale.message.edit = AsyncMock()
+        panel._picker_views.extend([survivor, stale])
+        published = []
+
+        async def publish(*args, **kwargs):
+            fresh = kwargs["view"]
+            published.append({
+                "survivor_registered": survivor in fresh._picker_views,
+                "survivor_bound": all(
+                    s.panel is fresh for s in survivor.walk_children()
+                    if isinstance(s, _ModelPickerSelect)),
+                "stale_disabled": all(
+                    s.disabled for s in stale.walk_children()
+                    if isinstance(s, _ModelPickerSelect)),
+            })
+
+        panel.message.edit = AsyncMock(side_effect=publish)
+        await _refresh_panel_message(panel, exclude_view=survivor)
+        self.assertEqual(len(published), 1)
+        self.assertTrue(published[0]["survivor_registered"])
+        self.assertTrue(published[0]["survivor_bound"])
+        self.assertTrue(published[0]["stale_disabled"])
+        stale.message.edit.assert_awaited_once()
+
+    async def test_refresh_publish_failure_rehomes_survivor_back(self):
+        # If publishing the fresh panel fails, the old panel is still on
+        # display, so the survivor must go back to it (not stay bound to
+        # an unpublished panel), while stale pickers stay disabled.
+        panel = await self._panel()
+        survivor = _ModelPickerView(panel, [{"id": "m1"}])
+        stale = _ModelPickerView(panel, [{"id": "m1"}])
+        panel._picker_views.extend([survivor, stale])
+        seen_fresh = []
+
+        async def failing_publish(*args, **kwargs):
+            seen_fresh.append(kwargs["view"])
+            raise RuntimeError("publish failed")
+
+        panel.message = Mock()
+        panel.message.edit = AsyncMock(side_effect=failing_publish)
+        with self.assertRaises(RuntimeError):
+            await _refresh_panel_message(panel, exclude_view=survivor)
+        self.assertIn(survivor, panel._picker_views)
+        self.assertNotIn(survivor, seen_fresh[0]._picker_views)
+        self.assertTrue(all(
+            s.panel is panel for s in survivor.walk_children()
+            if isinstance(s, _ModelPickerSelect)))
+        self.assertTrue(all(
+            s.disabled for s in stale.walk_children()
+            if isinstance(s, _ModelPickerSelect)))
+
+    async def test_scope_flip_defers_before_picker_edits(self):
+        # The scope interaction must be acknowledged before any picker
+        # message edit is awaited, and the original message edited only
+        # after invalidation.
+        panel = await self._panel()
+        view = _ModelPickerView(panel, [{"id": "m1"}])
+        view.message = Mock()
+        order = []
+        view.message.edit = AsyncMock(
+            side_effect=lambda *a, **k: order.append("picker_edit"))
+        panel._picker_views.append(view)
+        scope_btn = next(i for i in panel.walk_children()
+                         if isinstance(i, _ScopeButton))
+        interaction = mock_interaction()
+        interaction.response.defer = AsyncMock(
+            side_effect=lambda *a, **k: order.append("defer"))
+        interaction.edit_original_response = AsyncMock(
+            side_effect=lambda *a, **k: order.append("original_edit"))
+        await scope_btn.callback(interaction)
+        self.assertEqual(order, ["defer", "picker_edit", "original_edit"])
+        interaction.response.edit_message.assert_not_awaited()
+        self.assertTrue(panel.server_scope)
+        self.assertTrue(all(
+            s.disabled for s in view.walk_children()
+            if isinstance(s, _ModelPickerSelect)))
+
     async def test_scope_flip_invalidates_open_picker(self):
         # A picker discovered against the channel endpoint must not write
         # after the panel flips to server-wide scope.
@@ -1183,11 +1305,16 @@ class ModelPickerTests(unittest.IsolatedAsyncioTestCase):
         scope_btn = next(i for i in panel.walk_children()
                          if isinstance(i, _ScopeButton))
         interaction = mock_interaction()
+        interaction.response.defer = AsyncMock()
+        interaction.edit_original_response = AsyncMock()
         await scope_btn.callback(interaction)
         self.assertIsNone(panel.scope_id)
         selects = [i for i in view.walk_children()
                    if isinstance(i, _ModelPickerSelect)]
         self.assertTrue(all(s.disabled for s in selects))
+        interaction.response.defer.assert_awaited_once()
+        interaction.edit_original_response.assert_awaited_once_with(
+            view=panel)
 
     async def test_scope_flip_attempts_picker_message_edit(self):
         # The scope-flip invalidation path must actually attempt the
@@ -1199,7 +1326,11 @@ class ModelPickerTests(unittest.IsolatedAsyncioTestCase):
         panel._picker_views.append(view)
         scope_btn = next(i for i in panel.walk_children()
                          if isinstance(i, _ScopeButton))
-        await scope_btn.callback(mock_interaction())
+        interaction = mock_interaction()
+        interaction.response.defer = AsyncMock()
+        interaction.edit_original_response = AsyncMock()
+        await scope_btn.callback(interaction)
+        interaction.response.defer.assert_awaited_once()
         view.message.edit.assert_awaited_once_with(view=view)
 
     async def test_picker_pick_keeps_sibling_select_enabled(self):
@@ -1259,7 +1390,11 @@ class ModelPickerTests(unittest.IsolatedAsyncioTestCase):
         fresh = panel.message.edit.await_args.kwargs["view"]
         scope_btn = next(i for i in fresh.walk_children()
                          if isinstance(i, _ScopeButton))
-        await scope_btn.callback(mock_interaction())
+        interaction = mock_interaction()
+        interaction.response.defer = AsyncMock()
+        interaction.edit_original_response = AsyncMock()
+        await scope_btn.callback(interaction)
+        interaction.response.defer.assert_awaited_once()
         self.assertIsNone(fresh.scope_id)
         self.assertTrue(all(s.disabled for s in selects))
 
