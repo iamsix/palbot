@@ -1,5 +1,6 @@
 """Model discovery + catalog: python -m unittest discover -s tests -p test_model_discovery.py."""
 
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -8,7 +9,9 @@ import discord
 
 from modules.copilot import Copilot, _format_models_reply
 from modules.llm_providers import OpenAIProvider
-from modules.llm_providers.openai import (CONTEXT_OVERHEAD_TOKENS,
+from modules.llm_providers.openai import (CONTEXT_CACHE_TTL_S,
+                                          CONTEXT_OVERHEAD_TOKENS,
+                                          _coerce_int,
                                           _context_caps_from_models)
 
 
@@ -25,6 +28,42 @@ class ContextLengthDiscoveryTests(unittest.TestCase):
             {"id": "m", "max_prompt_tokens": 1000, "context_length": 5000},
         ])
         self.assertEqual(caps, {"m": 1000})
+
+    def test_string_context_fields_are_coerced(self):
+        # Gateways may advertise context sizes as JSON strings.
+        caps = _context_caps_from_models([
+            {"id": "a", "context_length": "1048576"},
+            {"id": "b", "max_prompt_tokens": "1000"},
+            {"id": "c", "max_model_len": "9000"},
+        ])
+        self.assertEqual(caps, {"a": 1048576 - CONTEXT_OVERHEAD_TOKENS,
+                                "b": 1000,
+                                "c": 9000 - CONTEXT_OVERHEAD_TOKENS})
+
+    def test_non_numeric_context_fields_are_skipped(self):
+        caps = _context_caps_from_models([
+            {"id": "a", "context_length": "many"},
+            {"id": "b", "context_length": True},
+            {"id": "c", "context_length": "262144", "max_prompt_tokens": "junk"},
+        ])
+        self.assertEqual(caps, {"c": 262144 - CONTEXT_OVERHEAD_TOKENS})
+
+    def test_overflow_context_fields_are_skipped(self):
+        # JSON 1e999 parses to float("inf"); int(inf) raises OverflowError.
+        # Such entries must be skipped, and _coerce_int must reject inf/nan
+        # while still accepting plain ints and numeric strings.
+        caps = _context_caps_from_models([
+            {"id": "a", "context_length": float("inf")},
+            {"id": "b", "context_length": float("nan")},
+            {"id": "c", "context_length": "1e999"},
+            {"id": "d", "context_length": "262144"},
+        ])
+        self.assertEqual(caps, {"d": 262144 - CONTEXT_OVERHEAD_TOKENS})
+        self.assertIsNone(_coerce_int(float("inf")))
+        self.assertIsNone(_coerce_int(float("-inf")))
+        self.assertIsNone(_coerce_int(float("nan")))
+        self.assertEqual(_coerce_int(42), 42)
+        self.assertEqual(_coerce_int("42"), 42)
 
     def test_max_model_len_wins_over_context_length(self):
         caps = _context_caps_from_models([
@@ -137,6 +176,73 @@ class ModelCatalogTests(unittest.IsolatedAsyncioTestCase):
         await provider.refresh_context_limits(force=True)
         self.assertIsNone(provider.context_limit_for("m"))
         self.assertEqual(provider.context_caps(), {})
+
+    async def test_caps_less_endpoint_negative_result_is_cached(self):
+        # Both endpoints answering with no caps is a result worth caching:
+        # a non-forced refresh inside the TTL must not re-probe them.
+        provider = OpenAIProvider(Mock())
+        provider._get_gateway_json = AsyncMock(side_effect=[
+            {"data": []}, {},
+        ])
+        await provider.refresh_context_limits(force=True)
+        await provider.refresh_context_limits(force=False)
+        self.assertEqual(provider._get_gateway_json.await_count, 2)
+        self.assertEqual(provider.context_caps(), {})
+
+    async def test_failed_probe_is_not_negatively_cached(self):
+        # A failed /models probe (None) is transient: the next non-forced
+        # refresh must re-probe instead of serving a cached negative.
+        provider = OpenAIProvider(Mock())
+        provider._get_gateway_json = AsyncMock(side_effect=[
+            None, None,  # both probes fail
+            {"data": [{"id": "m", "context_length": 100000}]},
+        ])
+        await provider.refresh_context_limits(force=True)
+        self.assertEqual(provider.context_caps(), {})
+        await provider.refresh_context_limits(force=False)
+        self.assertEqual(provider._get_gateway_json.await_count, 3)
+        self.assertIsNotNone(provider.context_limit_for("m"))
+
+    async def test_failed_props_probe_is_not_negatively_cached(self):
+        # /models answering empty but /props failing is also transient:
+        # only both endpoints answering successfully earns a negative cache.
+        provider = OpenAIProvider(Mock())
+        provider._get_gateway_json = AsyncMock(side_effect=[
+            {"data": []}, None,  # /props fails
+            {"data": []}, {},    # both answer, no caps
+        ])
+        await provider.refresh_context_limits(force=True)
+        await provider.refresh_context_limits(force=False)
+        self.assertEqual(provider._get_gateway_json.await_count, 4)
+        # The second (successful, caps-less) refresh is negatively cached.
+        await provider.refresh_context_limits(force=False)
+        self.assertEqual(provider._get_gateway_json.await_count, 4)
+
+    async def test_negative_cache_expires_after_ttl(self):
+        provider = OpenAIProvider(Mock())
+        provider._get_gateway_json = AsyncMock(side_effect=[
+            {"data": []}, {},
+            {"data": []}, {},
+        ])
+        await provider.refresh_context_limits(force=True)
+        await provider.refresh_context_limits(force=False)
+        self.assertEqual(provider._get_gateway_json.await_count, 2)
+        provider._context_fetched_at = (time.monotonic()
+                                        - CONTEXT_CACHE_TTL_S - 1)
+        await provider.refresh_context_limits(force=False)
+        self.assertEqual(provider._get_gateway_json.await_count, 4)
+
+    async def test_force_reprobes_inside_ttl(self):
+        provider = OpenAIProvider(Mock())
+        provider._get_gateway_json = AsyncMock(side_effect=[
+            {"data": []}, {},
+            {"data": [{"id": "m", "context_length": 100000}]},
+        ])
+        await provider.refresh_context_limits(force=True)
+        self.assertEqual(provider.context_caps(), {})
+        await provider.refresh_context_limits(force=True)
+        self.assertEqual(provider._get_gateway_json.await_count, 3)
+        self.assertIsNotNone(provider.context_limit_for("m"))
 
     def test_repr_does_not_crash(self):
         # Regression: __repr__ used to reference a nonexistent attribute.

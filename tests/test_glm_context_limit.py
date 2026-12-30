@@ -42,6 +42,34 @@ class GLMContextLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(qe, {"qwen4": 100000})
         self.assertEqual(_caps_from_props_payload({}), {})
 
+    def test_props_caps_string_fields_are_coerced(self):
+        # Gateways may advertise /props limits as JSON strings, just like
+        # /v1/models; overflow/inf values must be rejected, not crash.
+        self.assertEqual(
+            _caps_from_props_payload({"model_alias": "m",
+                                      "max_prompt_tokens": "100000"}),
+            {"m": 100000})
+        # Top-level max_model_len is used as-is (only n_ctx, below, gets
+        # the overhead reserve).
+        self.assertEqual(
+            _caps_from_props_payload({"model_alias": "m",
+                                      "max_model_len": "90000"}),
+            {"m": 90000})
+        self.assertEqual(
+            _caps_from_props_payload(
+                {"model_alias": "llama",
+                 "default_generation_settings": {"n_ctx": "50000"}}),
+            {"llama": 50000 - CONTEXT_OVERHEAD_TOKENS})
+        self.assertEqual(
+            _caps_from_props_payload({"model_alias": "m",
+                                      "max_prompt_tokens": float("inf"),
+                                      "max_model_len": "junk"}),
+            {})
+        self.assertEqual(
+            _caps_from_props_payload({"model_alias": "m",
+                                      "max_prompt_tokens": True}),
+            {})
+
     async def test_props_fallback_when_models_silent(self):
         provider = OpenAIProvider(Mock())
         provider._get_gateway_json = AsyncMock(side_effect=[
