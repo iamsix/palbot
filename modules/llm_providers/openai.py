@@ -17,6 +17,20 @@ CONTEXT_OVERHEAD_TOKENS = 4096
 CONTEXT_CACHE_TTL_S = 300.0
 
 
+def _coerce_int(value):
+    """int(value) for endpoint-supplied numbers, or None when unusable.
+
+    Gateways may advertise these fields as JSON strings ("262144");
+    booleans and non-numeric values are not context sizes.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _context_caps_from_models(data: list) -> Dict[str, int]:
     """Per-model prompt budgets from a /v1/models payload (qengine fields).
 
@@ -28,13 +42,15 @@ def _context_caps_from_models(data: list) -> Dict[str, int]:
     caps = {}
     for entry in data or []:
         model = entry.get("id")
-        cap = entry.get("max_prompt_tokens")
-        if cap is None and entry.get("max_model_len"):
-            cap = entry["max_model_len"] - CONTEXT_OVERHEAD_TOKENS
-        elif cap is None and entry.get("context_length"):
-            cap = entry["context_length"] - CONTEXT_OVERHEAD_TOKENS
-        if model and cap:
-            caps[model] = int(cap)
+        cap = _coerce_int(entry.get("max_prompt_tokens"))
+        if cap is None:
+            total = _coerce_int(entry.get("max_model_len"))
+            if total is None:
+                total = _coerce_int(entry.get("context_length"))
+            if total is not None:
+                cap = total - CONTEXT_OVERHEAD_TOKENS
+        if model and cap and cap > 0:
+            caps[model] = cap
     return caps
 
 
@@ -46,14 +62,16 @@ def _caps_from_props_payload(payload: dict) -> Dict[str, int]:
     (prompt + reply of one sequence), which gets the same overhead reserve.
     """
     gen = payload.get("default_generation_settings") or {}
-    cap = payload.get("max_prompt_tokens")
+    cap = _coerce_int(payload.get("max_prompt_tokens"))
     if cap is None:
-        cap = payload.get("max_model_len")
-    if cap is None and gen.get("n_ctx"):
-        cap = gen["n_ctx"] - CONTEXT_OVERHEAD_TOKENS
+        cap = _coerce_int(payload.get("max_model_len"))
+    if cap is None:
+        n_ctx = _coerce_int(gen.get("n_ctx"))
+        if n_ctx is not None:
+            cap = n_ctx - CONTEXT_OVERHEAD_TOKENS
     alias = payload.get("model_alias")
-    if alias and cap:
-        return {alias: int(cap)}
+    if alias and cap and cap > 0:
+        return {alias: cap}
     return {}
 
 
@@ -96,8 +114,11 @@ class OpenAIProvider(LLMProvider):
         """
         _api_key, base_url = await self.get_auth()
         now = time.monotonic()
-        if (not force and self._context_limits
-                and self._context_limits_url == base_url
+        # Positive and negative results are both cached for the TTL: a
+        # caps-less endpoint that answered successfully is not re-probed
+        # on every call until the TTL expires.
+        if (not force and self._context_limits_url == base_url
+                and self._context_fetched_at
                 and now - self._context_fetched_at < CONTEXT_CACHE_TTL_S):
             return self.context_caps()
         # /props lives at the server root; the configured base_url ends in /v1.
@@ -130,10 +151,11 @@ class OpenAIProvider(LLMProvider):
             self._context_fetched_at = now
         elif models_ok and props_ok:
             # Both endpoints answered successfully and advertise no caps:
-            # the previous caps are stale, not merely unrefreshed.
+            # the previous caps are stale, not merely unrefreshed. Cache
+            # the negative result for the TTL (see the fast path above).
             self._context_limits = {}
-            self._context_limits_url = ""
-            self._context_fetched_at = 0.0
+            self._context_limits_url = base_url
+            self._context_fetched_at = now
         return self.context_caps()
 
     async def _get_gateway_json(self, url: str):

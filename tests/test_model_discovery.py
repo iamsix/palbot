@@ -26,6 +26,25 @@ class ContextLengthDiscoveryTests(unittest.TestCase):
         ])
         self.assertEqual(caps, {"m": 1000})
 
+    def test_string_context_fields_are_coerced(self):
+        # Gateways may advertise context sizes as JSON strings.
+        caps = _context_caps_from_models([
+            {"id": "a", "context_length": "1048576"},
+            {"id": "b", "max_prompt_tokens": "1000"},
+            {"id": "c", "max_model_len": "9000"},
+        ])
+        self.assertEqual(caps, {"a": 1048576 - CONTEXT_OVERHEAD_TOKENS,
+                                "b": 1000,
+                                "c": 9000 - CONTEXT_OVERHEAD_TOKENS})
+
+    def test_non_numeric_context_fields_are_skipped(self):
+        caps = _context_caps_from_models([
+            {"id": "a", "context_length": "many"},
+            {"id": "b", "context_length": True},
+            {"id": "c", "context_length": "262144", "max_prompt_tokens": "junk"},
+        ])
+        self.assertEqual(caps, {"c": 262144 - CONTEXT_OVERHEAD_TOKENS})
+
     def test_max_model_len_wins_over_context_length(self):
         caps = _context_caps_from_models([
             {"id": "m", "max_model_len": 9000, "context_length": 5000},
@@ -136,6 +155,18 @@ class ModelCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(provider.context_limit_for("m"))
         await provider.refresh_context_limits(force=True)
         self.assertIsNone(provider.context_limit_for("m"))
+        self.assertEqual(provider.context_caps(), {})
+
+    async def test_caps_less_endpoint_negative_result_is_cached(self):
+        # Both endpoints answering with no caps is a result worth caching:
+        # a non-forced refresh inside the TTL must not re-probe them.
+        provider = OpenAIProvider(Mock())
+        provider._get_gateway_json = AsyncMock(side_effect=[
+            {"data": []}, {},
+        ])
+        await provider.refresh_context_limits(force=True)
+        await provider.refresh_context_limits(force=False)
+        self.assertEqual(provider._get_gateway_json.await_count, 2)
         self.assertEqual(provider.context_caps(), {})
 
     def test_repr_does_not_crash(self):

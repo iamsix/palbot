@@ -252,7 +252,7 @@ def _fresh_panel(panel):
     return fresh
 
 
-def _invalidate_picker_views(panel, exclude=None):
+async def _invalidate_picker_views(panel, exclude=None):
     """Disable picker views bound to a panel that is being rebuilt.
 
     A picker select writes via its panel's scope_id; once the panel message
@@ -271,9 +271,35 @@ def _invalidate_picker_views(panel, exclude=None):
         for item in view.walk_children():
             if isinstance(item, _ModelPickerSelect):
                 item.disabled = True
+        # Re-send the ephemeral picker message so the disabled state is
+        # visible: discord.py View does not track its message, so the
+        # button callback captures the followup message on the view.
+        # Best-effort only: the local disabled flags and view.stop()
+        # already prevent dispatch, so a failed edit must not abort the
+        # panel rebuild.
+        message = getattr(view, "message", None)
+        if message is not None and hasattr(message, "edit"):
+            try:
+                await message.edit(view=view)
+            except Exception:
+                pass
         view.stop()
     if hasattr(panel, "_picker_views"):
         panel._picker_views = remaining
+
+
+def _rehome_picker_view(view, fresh_panel):
+    """Bind a surviving picker view to the panel now on display.
+
+    The excluded view from a panel refresh keeps working only if its
+    selects point at the fresh panel: a later scope flip invalidates
+    `fresh_panel._picker_views`, which would otherwise never see it.
+    """
+    for item in view.walk_children():
+        if isinstance(item, _ModelPickerSelect):
+            item.panel = fresh_panel
+    if view not in getattr(fresh_panel, "_picker_views", []):
+        fresh_panel._picker_views.append(view)
 
 
 async def _refresh_panel_message(panel, exclude_view=None):
@@ -283,7 +309,9 @@ async def _refresh_panel_message(panel, exclude_view=None):
     fresh = _fresh_panel(panel)
     await fresh.refresh_acl_button()
     await panel.message.edit(view=fresh)
-    _invalidate_picker_views(panel, exclude=exclude_view)
+    await _invalidate_picker_views(panel, exclude=exclude_view)
+    if exclude_view is not None:
+        _rehome_picker_view(exclude_view, fresh)
 
 
 class _GroupModal(discord.ui.Modal):
@@ -387,7 +415,7 @@ class _ScopeButton(discord.ui.Button):
         self._refresh()
         # Open pickers were discovered against the old scope's endpoint;
         # they must not write to the new scope.
-        _invalidate_picker_views(self.panel)
+        await _invalidate_picker_views(self.panel)
         await interaction.response.edit_message(view=self.panel)
 
 
@@ -709,8 +737,10 @@ async def _discover_glm_models(bot, cache, guild_id, scope_id):
     """
     from modules.llm_providers import OpenAIProvider
     base_url = await cache.get_setting(guild_id, scope_id, "glm_base_url")
-    api_key = (await cache.get_setting(guild_id, None, "glm_api_key")
-               or await cache.get_setting(guild_id, scope_id, "glm_api_key"))
+    # glm_api_key is a GLOBAL setting: set_setting forces channel_id=None,
+    # so the guild-scoped lookup below already finds every stored row; a
+    # scope-scoped retry can never hit anything it missed.
+    api_key = await cache.get_setting(guild_id, None, "glm_api_key")
     provider = OpenAIProvider(bot, base_url=base_url, api_key=api_key)
     await provider.refresh_context_limits(force=True)
     return provider.model_catalog()
@@ -722,10 +752,19 @@ def _model_option_desc(model):
     name = model.get("name")
     if name and name != model.get("id"):
         bits.append(str(name))
-    ctx = (model.get("context_length") or model.get("max_model_len")
-           or model.get("max_prompt_tokens"))
-    if ctx:
-        bits.append(f"{ctx:,} ctx")
+    # Endpoint-supplied numbers may arrive as JSON strings (e.g. "262144");
+    # coerce before formatting, and skip values that are not integers.
+    for field in ("context_length", "max_model_len", "max_prompt_tokens"):
+        raw = model.get(field)
+        if isinstance(raw, bool) or raw is None:
+            continue
+        try:
+            ctx = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if ctx > 0:
+            bits.append(f"{ctx:,} ctx")
+            break
     if model.get("availability"):
         bits.append(str(model["availability"]))
     return _clip(" · ".join(bits), 100) if bits else None
@@ -746,7 +785,17 @@ class _ModelPickerSelect(discord.ui.Select):
         # values at 100 chars, and a longer id would break the whole
         # picker. The token maps back to the full id in the callback.
         self._model_by_token = {}
-        for index, model in enumerate([m for m in models if m.get("id")][:25]):
+        # Dedupe by id (first occurrence wins) before the 25-option cap:
+        # a repeated id matching the current setting would otherwise
+        # produce two default=True options, which the Discord API rejects.
+        unique_models = []
+        seen_ids = []
+        for model in models:
+            if not model.get("id") or model["id"] in seen_ids:
+                continue
+            seen_ids.append(model["id"])
+            unique_models.append(model)
+        for index, model in enumerate(unique_models[:25]):
             model_id = model["id"]
             token = f"m{index}"
             self._model_by_token[token] = model_id
@@ -842,14 +891,32 @@ class _ModelPickerButton(discord.ui.Button):
                 "catalog. Check `glm_base_url` / `glm_api_key`, or set the "
                 "model in the GLM model group.", ephemeral=True)
             return
-        view = _ModelPickerView(self.panel, models)
-        # Track the open picker so a panel rebuild can invalidate it: its
-        # selects are bound to this panel object, and a rebuilt panel may
-        # have a different scope.
-        if not hasattr(self.panel, "_picker_views"):
-            self.panel._picker_views = []
-        self.panel._picker_views.append(view)
-        await interaction.followup.send(view=view, ephemeral=True)
+        try:
+            view = _ModelPickerView(self.panel, models)
+            # Track the open picker so a panel rebuild can invalidate it: its
+            # selects are bound to this panel object, and a rebuilt panel may
+            # have a different scope.
+            if not hasattr(self.panel, "_picker_views"):
+                self.panel._picker_views = []
+            self.panel._picker_views.append(view)
+            sent = await interaction.followup.send(view=view, ephemeral=True)
+        except Exception:
+            # Building/sending the picker can fail on malformed catalog
+            # entries; the interaction is already deferred, so answer it
+            # instead of leaving a hanging spinner.
+            logger = getattr(getattr(self.panel, "bot", None), "logger", None)
+            if logger is not None:
+                logger.exception("model picker view failed")
+            try:
+                await interaction.followup.send(
+                    "🔎 The model picker couldn't be built — check the bot logs.",
+                    ephemeral=True)
+            except Exception:
+                pass
+            return
+        # discord.py View does not track its message; capture it so a
+        # later invalidation can re-send the picker in disabled form.
+        view.message = sent
 
 
 class _PanelView(discord.ui.LayoutView):
