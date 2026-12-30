@@ -20,6 +20,7 @@ from modules.aiconfig import (AIConfig, _AclModal, _BackToAdminButton, _GROUPS,
                               _UserToolsModal, _USER_TOGGLES, _clip,
                               _discover_glm_models, _field_placeholder,
                               _fmt_current, _fresh_panel, _refresh_panel_message,
+                              _rehome_picker_view,
                               _glm_settings_autocomplete, _model_option_desc, _settings_autocomplete,
                               _values_table)
 from modules.copilot import _GLM_TOOLS
@@ -852,6 +853,15 @@ class ModelPickerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(_model_option_desc({"id": "m",
                                                "context_length": True}))
 
+    def test_model_option_desc_skips_overflow_context(self):
+        # JSON 1e999 parses to float("inf"); int(inf) raises OverflowError,
+        # which must fall through to the next field, not crash the picker.
+        desc = _model_option_desc({"id": "m", "context_length": float("inf"),
+                                   "max_model_len": 131072})
+        self.assertIn("131,072 ctx", desc)
+        self.assertIsNone(_model_option_desc({"id": "m",
+                                              "context_length": float("nan")}))
+
     async def test_discover_glm_models_returns_catalog(self):
         fake = Mock()
         fake.refresh_context_limits = AsyncMock()
@@ -904,6 +914,21 @@ class ModelPickerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([o for o in sel.options if o.default]), 1)
         self.assertEqual(sel._model_by_token, {"m0": "m1", "m1": "m2"})
 
+    async def test_picker_select_dedupe_over_25_first_occurrence_wins(self):
+        # Dedupe runs before the 25-option cap, and the first occurrence's
+        # metadata wins: a duplicate must neither eat a slot nor overwrite
+        # the entry that made it into the picker.
+        panel = await self._panel()
+        models = [{"id": "m1", "context_length": 111111},
+                  {"id": "m1", "context_length": 222222}]
+        models += [{"id": f"m{i}"} for i in range(2, 32)]  # 30 unique ids
+        sel = _ModelPickerSelect(panel, models, "glm_model", "pick")
+        self.assertEqual(len(sel.options), 25)
+        self.assertEqual(sel._model_by_token["m0"], "m1")
+        self.assertEqual(sel._model_by_token["m24"], "m25")
+        self.assertIn("111,111 ctx", sel.options[0].description)
+        self.assertNotIn("222,222", sel.options[0].description)
+
     async def test_picker_button_string_context_catalog_sends_view(self):
         # A string-typed context field in the catalog must not crash the
         # picker build or hang the deferred interaction.
@@ -933,6 +958,47 @@ class ModelPickerTests(unittest.IsolatedAsyncioTestCase):
         msg = interaction.followup.send.await_args.args[0]
         self.assertIn("couldn't be built", msg)
         self.assertNotIn("view", interaction.followup.send.await_args.kwargs)
+
+    async def test_picker_button_discovery_error_fallback_send_failure(self):
+        # Even the discovery-failure fallback answer can raise (expired
+        # interaction); the callback must swallow it, not hang or crash.
+        panel = await self._panel()
+        btn = _ModelPickerButton(panel)
+        interaction = mock_interaction()
+        interaction.response.defer = AsyncMock()
+        interaction.followup.send = AsyncMock(side_effect=RuntimeError("gone"))
+        with patch("modules.aiconfig._discover_glm_models",
+                    AsyncMock(side_effect=RuntimeError("boom"))):
+            await btn.callback(interaction)  # must not raise
+        interaction.followup.send.assert_awaited_once()
+
+    async def test_picker_button_view_build_fallback_send_failure(self):
+        # The inner guarded try: the view send raises, then the fallback
+        # send raises too — the callback must still complete.
+        panel = await self._panel()
+        btn = _ModelPickerButton(panel)
+        interaction = mock_interaction()
+        interaction.response.defer = AsyncMock()
+        interaction.followup.send = AsyncMock(side_effect=RuntimeError("gone"))
+        with patch("modules.aiconfig._discover_glm_models",
+                    AsyncMock(return_value=[{"id": "m1"}])), \
+             patch("modules.aiconfig._ModelPickerView",
+                    side_effect=RuntimeError("boom")):
+            await btn.callback(interaction)  # must not raise
+        # First attempt is the fallback answer (view build failed before
+        # any send); it raised, so exactly one attempt was made.
+        interaction.followup.send.assert_awaited_once()
+
+    async def test_picker_button_empty_catalog_fallback_send_failure(self):
+        panel = await self._panel()
+        btn = _ModelPickerButton(panel)
+        interaction = mock_interaction()
+        interaction.response.defer = AsyncMock()
+        interaction.followup.send = AsyncMock(side_effect=RuntimeError("gone"))
+        with patch("modules.aiconfig._discover_glm_models",
+                    AsyncMock(return_value=[])):
+            await btn.callback(interaction)  # must not raise
+        interaction.followup.send.assert_awaited_once()
 
     async def test_picker_select_writes_setting(self):
         panel = await self._panel()
@@ -1123,6 +1189,19 @@ class ModelPickerTests(unittest.IsolatedAsyncioTestCase):
                    if isinstance(i, _ModelPickerSelect)]
         self.assertTrue(all(s.disabled for s in selects))
 
+    async def test_scope_flip_attempts_picker_message_edit(self):
+        # The scope-flip invalidation path must actually attempt the
+        # picker-message edit, not just disable selects locally.
+        panel = await self._panel()
+        view = _ModelPickerView(panel, [{"id": "m1"}])
+        view.message = Mock()
+        view.message.edit = AsyncMock()
+        panel._picker_views.append(view)
+        scope_btn = next(i for i in panel.walk_children()
+                         if isinstance(i, _ScopeButton))
+        await scope_btn.callback(mock_interaction())
+        view.message.edit.assert_awaited_once_with(view=view)
+
     async def test_picker_pick_keeps_sibling_select_enabled(self):
         # Picking one model refreshes the panel, but the sibling dropdown
         # in the same picker is still bound to the same panel and scope.
@@ -1143,7 +1222,26 @@ class ModelPickerTests(unittest.IsolatedAsyncioTestCase):
         # display, so a later scope flip on that panel can invalidate it.
         fresh = panel.message.edit.await_args.kwargs["view"]
         self.assertIn(view, fresh._picker_views)
+        self.assertNotIn(view, panel._picker_views)
         self.assertTrue(all(s.panel is fresh for s in selects))
+
+    async def test_rehome_picker_view_transfers_ownership(self):
+        # Re-homing must remove the view from the old panel's list, not
+        # just add it to the new one — otherwise both panels own it and a
+        # later invalidation via the old panel double-handles it.
+        panel = await self._panel()
+        fresh = _fresh_panel(panel)
+        view = _ModelPickerView(panel, [{"id": "m1"}])
+        panel._picker_views.append(view)
+        _rehome_picker_view(view, panel, fresh)
+        self.assertNotIn(view, panel._picker_views)
+        self.assertIn(view, fresh._picker_views)
+        selects = [i for i in view.walk_children()
+                   if isinstance(i, _ModelPickerSelect)]
+        self.assertTrue(all(s.panel is fresh for s in selects))
+        # Re-homing again must not duplicate the view on the new panel.
+        _rehome_picker_view(view, panel, fresh)
+        self.assertEqual(fresh._picker_views.count(view), 1)
 
     async def test_rehomed_picker_invalidated_by_scope_flip(self):
         # End-to-end stale-scope guard: after a pick re-homes the picker

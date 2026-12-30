@@ -19,6 +19,7 @@ from discord.ext import commands
 from modules.ai_cache import (AICache, SETTINGS_SPEC, SETTINGS_HELP,
                               GLOBAL_SETTINGS, SECRET_SETTINGS, ENUM_SETTINGS)
 from modules.copilot import _GLM_TOOLS, _glm_disabled_tools
+from modules.llm_providers.openai import _coerce_int
 
 BOT_ADMIN_ROLE = "Bot Admin"
 _RESET_WORDS = ("none", "reset", "clear", "default")
@@ -288,16 +289,22 @@ async def _invalidate_picker_views(panel, exclude=None):
         panel._picker_views = remaining
 
 
-def _rehome_picker_view(view, fresh_panel):
+def _rehome_picker_view(view, old_panel, fresh_panel):
     """Bind a surviving picker view to the panel now on display.
 
     The excluded view from a panel refresh keeps working only if its
     selects point at the fresh panel: a later scope flip invalidates
     `fresh_panel._picker_views`, which would otherwise never see it.
+    Ownership transfers: the view must leave the old panel's list, or a
+    later invalidation via the old panel would handle it a second time.
     """
     for item in view.walk_children():
         if isinstance(item, _ModelPickerSelect):
             item.panel = fresh_panel
+    if old_panel is not None:
+        old_views = getattr(old_panel, "_picker_views", [])
+        if view in old_views:
+            old_views.remove(view)
     if view not in getattr(fresh_panel, "_picker_views", []):
         fresh_panel._picker_views.append(view)
 
@@ -311,7 +318,7 @@ async def _refresh_panel_message(panel, exclude_view=None):
     await panel.message.edit(view=fresh)
     await _invalidate_picker_views(panel, exclude=exclude_view)
     if exclude_view is not None:
-        _rehome_picker_view(exclude_view, fresh)
+        _rehome_picker_view(exclude_view, panel, fresh)
 
 
 class _GroupModal(discord.ui.Modal):
@@ -753,16 +760,10 @@ def _model_option_desc(model):
     if name and name != model.get("id"):
         bits.append(str(name))
     # Endpoint-supplied numbers may arrive as JSON strings (e.g. "262144");
-    # coerce before formatting, and skip values that are not integers.
+    # _coerce_int rejects bools, None, non-numeric and overflowing values.
     for field in ("context_length", "max_model_len", "max_prompt_tokens"):
-        raw = model.get(field)
-        if isinstance(raw, bool) or raw is None:
-            continue
-        try:
-            ctx = int(raw)
-        except (TypeError, ValueError):
-            continue
-        if ctx > 0:
+        ctx = _coerce_int(model.get(field))
+        if ctx is not None and ctx > 0:
             bits.append(f"{ctx:,} ctx")
             break
     if model.get("availability"):
@@ -881,15 +882,23 @@ class _ModelPickerButton(discord.ui.Button):
             logger = getattr(getattr(self.panel, "bot", None), "logger", None)
             if logger is not None:
                 logger.exception("model picker discovery failed")
-            await interaction.followup.send(
-                "🔎 Model discovery failed — check the bot logs.",
-                ephemeral=True)
+            try:
+                await interaction.followup.send(
+                    "🔎 Model discovery failed — check the bot logs.",
+                    ephemeral=True)
+            except Exception:
+                # Even the fallback answer can fail (e.g. the interaction
+                # expired); nothing more can be sent, so swallow it.
+                pass
             return
         if not models or not any(m.get("id") for m in models):
-            await interaction.followup.send(
-                "🔎 The configured GLM endpoint didn't advertise a model "
-                "catalog. Check `glm_base_url` / `glm_api_key`, or set the "
-                "model in the GLM model group.", ephemeral=True)
+            try:
+                await interaction.followup.send(
+                    "🔎 The configured GLM endpoint didn't advertise a model "
+                    "catalog. Check `glm_base_url` / `glm_api_key`, or set the "
+                    "model in the GLM model group.", ephemeral=True)
+            except Exception:
+                pass
             return
         try:
             view = _ModelPickerView(self.panel, models)

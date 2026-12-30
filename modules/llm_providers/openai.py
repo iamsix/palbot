@@ -27,7 +27,9 @@ def _coerce_int(value):
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # int(float("inf")) raises OverflowError, not ValueError: a JSON
+        # 1e999 parses to inf and must be rejected like any other junk.
         return None
 
 
