@@ -31,12 +31,25 @@ counts/estimates and budget omissions; API-reported usage takes precedence.
 Text-only requests keep their original string payload, and images are treated
 as background context unless the question specifically asks about them.
 
+## Web search
+
+Bot Admins can select `!claiconfig search_provider parallel` in a channel or
+use **Clai misc** in `/aiconfig`. Restore `search_provider auto` for the default
+Brave search (when configured) with Google fallback.
+
+Parallel sends the original `!sclai` or `!sglm` question, or GLM's generated
+`web_search` query, to `https://mcp.parallel.ai/mcp?tools=web_search` without an
+API key. Queries can contain sensitive details from the conversation. Avoid
+private information. Anonymous rate limits apply. Parallel uses source URLs
+and excerpts within `search_max_tokens` without fetching pages or retrying
+through another provider. GLM's separate `fetch_url` tool is unchanged.
+
 ## GLM tools
 
 With `glm_tools_enabled` on (default), `!glm` offers the model native
 OpenAI-compatible `tools`:
 
-- `web_search` (query → Brave/Google search with page content)
+- `web_search` (query → configured search provider)
 - `fetch_url` (a specific http(s) URL → readable page text)
 - `search_history` (guild-wide Discord message search over the server's full
   history, for anything the injected context doesn't already cover)
@@ -46,7 +59,7 @@ OpenAI-compatible `tools`:
 
 The model decides when to call them, guided by a static tool-boundary note
 appended to the system prompt. Web tool calls execute through the same
-grounding helpers as `!sglm` (`brave_api_key` global setting,
+grounding helpers as `!sglm` (`search_provider` setting,
 `search_max_tokens` budget), up to `GLM_MAX_TOOL_ROUNDS` (2) tool rounds
 per invocation. After the cap, pending tool calls get a budget-exhausted
 note and one final tools-free call forces a text answer.

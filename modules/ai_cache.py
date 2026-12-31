@@ -93,6 +93,7 @@ SETTINGS_SPEC = {
     "raw_max_tokens":     (5000, 500,  50000),
     "compact_max_tokens": (2000, 500,  10000),
     "recompact_raw_tokens": (15000, 2000, 100000),
+    "search_provider":    ("auto", None, None),
     "search_max_tokens":  (8000, 1000, 50000),
     "max_output_tokens":  (500,  100,  4000),
     "image_lookback":     (10,   0,    50),
@@ -135,7 +136,8 @@ GLOBAL_SETTINGS = {"brave_api_key", "glm_api_key", "github_token"}
 SECRET_SETTINGS = {"brave_api_key", "glm_api_key", "github_token"}
 
 # Settings with a fixed set of allowed values; validated and normalized (strip/lower) on store
-ENUM_SETTINGS = {"glm_thinking_backend": ("off", "strata")}
+ENUM_SETTINGS = {"glm_thinking_backend": ("off", "strata"),
+                 "search_provider": ("auto", "parallel")}
 
 # Settings a user may override for themselves on top of the guild/channel
 # setting (issue #295: per-user light customization, e.g. opting out of
@@ -154,7 +156,8 @@ SETTINGS_HELP = {
     "raw_max_tokens":     "Max tokens for the raw message window — trims oldest if exceeded",
     "compact_max_tokens": "Target size for the compaction summary",
     "recompact_raw_tokens":"Overflow token threshold before re-compaction triggers",
-    "search_max_tokens":  "Max tokens for web search results (!sclai)",
+    "search_provider":    "Auto uses Brave/Google. Parallel receives queries. Avoid private data. Anonymous rate limits apply.",
+    "search_max_tokens":  "Max tokens for web search results",
     "max_output_tokens":  "Max tokens the bot can generate per response",
     "image_lookback":     "For clai/sclai/glm/sglm: scan this many prior messages plus the command message for images; 0 or context off disables all images",
     "debug":              "Show token debug info to bot admins (on/off)",
