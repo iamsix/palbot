@@ -150,6 +150,42 @@ class Pics(commands.Cog):
 
 
 
+_IG_POST_PATH = re.compile(r"^/(p|reel|tv)/([A-Za-z0-9_-]+)/?$")
+_IG_SHARE_PATH = re.compile(r"^/share/(?:(?:p|reel)/)?[A-Za-z0-9_-]+/?$")
+_IG_HOSTS = ("instagram.com", "www.instagram.com")
+
+
+def _absolute_instagram_url(match):
+    # Only the matched text, never match.string (the whole message):
+    # URL(match.string) is a relative URL whenever the message has any
+    # surrounding text, and with_host() then raises ValueError.
+    text = match.group(0)
+    if "://" not in text:
+        text = "https://" + text
+    return URL(text)
+
+
+def _post_from_url(url):
+    """Return (kind, shortcode) for a canonical post URL, else None."""
+    if url.scheme != "https" or url.host not in _IG_HOSTS:
+        return None
+    found = _IG_POST_PATH.match(url.path)
+    if not found:
+        return None
+    return found.group(1), found.group(2)
+
+
+def _is_share_url(url):
+    return (url.scheme == "https" and url.host in _IG_HOSTS
+            and bool(_IG_SHARE_PATH.match(url.path)))
+
+
+def _mirror_url(url):
+    # Fallback embed host. Caller must pass an absolute URL with a host;
+    # _absolute_instagram_url guarantees that for matched URLs.
+    return url.with_host("kkinstagram.com").with_query(None)
+
+
 class Vids(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -225,7 +261,15 @@ class Vids(commands.Cog):
 
     REDDIT_URL = re.compile(r'v\.redd\.it|reddit\.com/r/')
     REDDIT_GIF = re.compile(r'preview.redd.it/.+\.gif\?format=mp4')
-    IG_URL = re.compile(r"\binstagram.com\/([a-zA-Z0-9\.\_\-]+)?/(p/)?([a-zA-Z0-9\-\_\.]+)\/?")
+    # kind is p/reel/tv/share; a /share/ token is not a shortcode and
+    # must be resolved first (see _resolve_share_url). Code charset
+    # excludes '.' so a trailing sentence period is not captured.
+    IG_URL = re.compile(
+        # Username must not swallow a reserved segment: without the
+        # lookahead, /share/<token> parses as username='share'.
+        r"\binstagram\.com/(?:(?!p/|reel/|tv/|share/)(?P<username>[A-Za-z0-9._-]+)/)?"
+        r"(?:(?P<kind>p|reel|tv|share)(?:/(?P<subkind>p|reel))?/)?"
+        r"(?P<code>[A-Za-z0-9_-]+)/?")
     URL_REGEX = re.compile(r"(?i)\b((?:https?://|www\d{0,3}[.]|[a-z0-9.\-]+[.][a-z]{2,4}/)(?:[^\s()<>]+|\(([^\s()<>])*\))+(?:\(([^\s()<>])*\)|[^\s`!()\[\]{};:'\".,<>?«»“”‘’]))")
     @commands.Cog.listener()
     async def on_message(self, message):
@@ -247,22 +291,85 @@ class Vids(commands.Cog):
         if ig:
             await self.ig_url(message, ig)
 
-    async def ig_url(self, message, url):
+    async def _resolve_share_url(self, share_url):
+        """Resolve an instagram.com/share/<token> URL to a canonical
+        /p/<shortcode>/ or /reel/<shortcode>/ URL, or return None.
+
+        Instagram answers a bare Mozilla/5.0 user agent with a 302 whose
+        Location is the real post; a full browser user agent gets a
+        login-walled page that only redirects via JavaScript. Follow
+        redirects manually, only ever requesting instagram.com/share/
+        hops, and rebuild the result from the validated path instead of
+        trusting the raw Location header. None means unresolvable:
+        login wall, expired token, non-Instagram redirect, loop, or
+        timeout. No retries, no body scraping."""
+        if not _is_share_url(share_url):
+            return None
+        current = share_url
+        seen = set()
+        for _ in range(5):
+            if str(current) in seen:
+                return None
+            seen.add(str(current))
+            try:
+                async with self.bot.session.get(
+                        current, allow_redirects=False,
+                        headers={'User-Agent': 'Mozilla/5.0'},
+                        timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                    if resp.status not in (301, 302, 303, 307, 308):
+                        return None
+                    location = resp.headers.get('Location')
+                    if not location:
+                        return None
+                    nxt = URL(current).join(URL(location))
+            except Exception as x:
+                print("IG share resolve exception:", x)
+                return None
+            post = _post_from_url(nxt)
+            if post:
+                return URL(f"https://www.instagram.com/{post[0]}/{post[1]}/")
+            if _is_share_url(nxt):
+                current = nxt
+                continue
+            return None
+        return None
+
+    async def ig_url(self, message, match):
         ctx = await self.bot.get_context(message, cls=self.bot.utils.MoreContext)
         headers = {'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:144.0) Gecko/20100101 Firefox/144.0"}
 
         async with message.channel.typing():
             pass
+        canonical = _absolute_instagram_url(match)
+        shortcode = match.group('code')
+        if match.group('kind') == 'share':
+            resolved = await self._resolve_share_url(canonical)
+            if not resolved:
+                await ctx.send(
+                    f"Could not resolve Instagram share link {canonical}. "
+                    "Send the post's own /p/ or /reel/ link instead.")
+                return
+            parsed = _post_from_url(resolved)
+            if not parsed:
+                await ctx.send(
+                    f"Could not resolve Instagram share link {canonical}. "
+                    "Send the post's own /p/ or /reel/ link instead.")
+                return
+            canonical = resolved
+            shortcode = parsed[1]
         try:
-            post = instaloader.Post.from_shortcode(self.il.context, url.group(3))
+            post = instaloader.Post.from_shortcode(self.il.context, shortcode)
         except Exception as x:
             print("IG exception:", x)
-            url = URL(url.string)
-            url = url.with_host("kkinstagram.com").with_query(None)
-            await ctx.send(f"Failed to load IG post, might be 18+? This URL might work:\n{url}")
+            try:
+                mirror = _mirror_url(canonical)
+            except ValueError:
+                await ctx.send("Failed to load IG post, might be 18+?")
+            else:
+                await ctx.send(f"Failed to load IG post, might be 18+? This URL might work:\n{mirror}")
             return
         if post.is_video:
-            filename = url.group(3) + ".mp4"
+            filename = shortcode + ".mp4"
             async with self.bot.session.get(post.video_url, headers=headers) as resp:
                 viddata = await resp.read()
 
