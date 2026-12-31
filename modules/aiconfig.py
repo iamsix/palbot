@@ -74,7 +74,7 @@ _GROUPS = (
      ("compact_days", "raw_hours", "raw_max_tokens",
        "compact_max_tokens", "recompact_raw_tokens")),
     ("🎨 Clai misc", "Clai misc",
-     ("image_lookback", "search_max_tokens", "system_prompt",
+     ("image_lookback", "search_provider", "search_max_tokens", "system_prompt",
        "brave_api_key")),
 )
 
@@ -87,6 +87,7 @@ _HUMAN_LABELS = {
     "raw_max_tokens": "Raw recent-chat budget (tokens)",
     "compact_max_tokens": "Summary target size (tokens)",
     "recompact_raw_tokens": "Recompaction overflow trigger",
+    "search_provider": "Web search provider (Clai and GLM)",
     "search_max_tokens": "Web search result budget (tokens)",
     "max_output_tokens": "Max answer length (tokens)",
     "image_lookback": "Prior msgs scanned for images",
@@ -391,7 +392,8 @@ class _GroupModal(discord.ui.Modal):
                     label=v, value=v, default=(value == v))
                     for v in allowed])
             return (discord.ui.Label(text=label,
-                                     description=f"now: {value or 'unset'}",
+                                     description=(SETTINGS_HELP[key] if key == "search_provider"
+                                                  else f"now: {value or 'unset'}"),
                                      component=comp), comp)
         if _is_boolean_setting(key):
             comp = discord.ui.Checkbox(

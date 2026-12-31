@@ -30,6 +30,7 @@ from modules.ai_cache import (AICache, SETTINGS_SPEC, SETTINGS_HELP,
 from modules.llm_providers import CopilotProvider, OpenAIProvider
 from modules.context_gatherer import ContextGatherer
 from modules import github_issues
+from utils.parallel_search import parallel_search
 
 BOT_ADMIN_ROLE = "Bot Admin"
 
@@ -1504,6 +1505,20 @@ class Copilot(commands.Cog):
         if search_max_tokens is None:
             search_max_tokens = settings.get("search_max_tokens", 5000)
 
+        if settings.get("search_provider") == "parallel":
+            try:
+                context = await parallel_search(query, search_max_tokens)
+            except (aiohttp.ClientError, TimeoutError, ValueError, RecursionError):
+                # Never log the query or remote error, or fall back to another provider.
+                self.bot.logger.warning("Parallel web search failed")
+                if show_debug:
+                    debug_parts.append("search:parallel_err")
+                return ""
+            if show_debug:
+                count = self.provider.estimate_tokens(context) if context else 0
+                debug_parts.append(f"search:parallel={count}tok")
+            return context
+
         search_engine = None
         try:
             brave_key = await self.ai_cache.get_setting(ctx.guild.id, None, "brave_api_key")
@@ -2373,7 +2388,7 @@ RULES:
             if show_debug:
                 debug_parts.append("tool=web_search:missing_query")
             return "Error: web_search requires a non-empty 'query' argument."
-        if show_debug:
+        if show_debug and settings.get("search_provider") != "parallel":
             # Truncate so a long model-generated query can't dominate the debug line
             shown = query if len(query) <= 60 else query[:57] + "..."
             debug_parts.append(f'tool=web_search:"{shown}"')
