@@ -261,19 +261,26 @@ class Vids(commands.Cog):
 
     REDDIT_URL = re.compile(r'v\.redd\.it|reddit\.com/r/')
     REDDIT_GIF = re.compile(r'preview.redd.it/.+\.gif\?format=mp4')
-    # kind is p/reel/tv/share; a /share/ token is not a shortcode and
-    # must be resolved first (see _resolve_share_url). Code charset
-    # excludes '.' so a trailing sentence period is not captured.
+    # kind is p/reel/tv/share and is required: without it a bare
+    # profile URL (instagram.com/<username>/) would match with the
+    # username captured as the code. A /share/ token is not a
+    # shortcode and must be resolved first (see _resolve_share_url).
+    # Code charset excludes '.' so a trailing sentence period is
+    # not captured.
     IG_URL = re.compile(
         # Username must not swallow a reserved segment: without the
         # lookahead, /share/<token> parses as username='share'.
         r"\binstagram\.com/(?:(?!p/|reel/|tv/|share/)(?P<username>[A-Za-z0-9._-]+)/)?"
-        r"(?:(?P<kind>p|reel|tv|share)(?:/(?P<subkind>p|reel))?/)?"
+        r"(?P<kind>p|reel|tv|share)(?:/(?P<subkind>p|reel))?/"
         r"(?P<code>[A-Za-z0-9_-]+)/?")
     URL_REGEX = re.compile(r"(?i)\b((?:https?://|www\d{0,3}[.]|[a-z0-9.\-]+[.][a-z]{2,4}/)(?:[^\s()<>]+|\(([^\s()<>])*\))+(?:\(([^\s()<>])*\)|[^\s`!()\[\]{};:'\".,<>?«»“”‘’]))")
     @commands.Cog.listener()
     async def on_message(self, message):
-        
+        user = getattr(self.bot, "user", None)
+        if user is not None and getattr(message, "author", None) is not None \
+                and message.author.id == user.id:
+            return
+
         reddit = self.REDDIT_URL.search(message.content)
         if reddit:
             url = self.URL_REGEX.search(message.content).group(0)
@@ -344,15 +351,12 @@ class Vids(commands.Cog):
         shortcode = match.group('code')
         if match.group('kind') == 'share':
             resolved = await self._resolve_share_url(canonical)
-            if not resolved:
-                await ctx.send(
-                    f"Could not resolve Instagram share link {canonical}. "
-                    "Send the post's own /p/ or /reel/ link instead.")
-                return
-            parsed = _post_from_url(resolved)
+            parsed = _post_from_url(resolved) if resolved else None
             if not parsed:
+                # No URL in the reply: on_message would re-match an
+                # instagram.com URL here and loop forever.
                 await ctx.send(
-                    f"Could not resolve Instagram share link {canonical}. "
+                    "Could not resolve Instagram share link. "
                     "Send the post's own /p/ or /reel/ link instead.")
                 return
             canonical = resolved

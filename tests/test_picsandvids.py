@@ -113,6 +113,15 @@ class IgUrlParsingTests(unittest.TestCase):
             self._groups("check https://www.instagram.com/share/EKEVjy6W7 please.")["code"],
             "EKEVjy6W7")
 
+    def test_profile_only_url_does_not_match(self):
+        # A single path segment is a profile, not a post: matching it
+        # would load the username as a shortcode.
+        for text in ("https://www.instagram.com/someuser/",
+                     "https://www.instagram.com/someuser",
+                     "https://www.instagram.com/some.user/",
+                     "instagram.com/someuser/"):
+            self.assertIsNone(Vids.IG_URL.search(text), text)
+
 
 class AbsoluteAndMirrorTests(unittest.TestCase):
     def test_absolute_url_from_match_in_surrounding_text(self):
@@ -282,6 +291,29 @@ class IgUrlTests(unittest.IsolatedAsyncioTestCase):
         sent = ctx.send.await_args.args[0]
         self.assertIn("share", sent)
         self.assertIn("/reel/", sent)
+        # The reply must not embed a URL on_message would re-match
+        # and loop on.
+        self.assertNotIn("instagram.com", sent)
+        self.assertIsNone(Vids.IG_URL.search(sent))
+
+    async def test_resolved_non_post_share_fails_without_url(self):
+        # _resolve_share_url only ever returns a /p/ or /reel/ URL in
+        # production, but a non-post result must take the same
+        # URL-free failure reply instead of a second copy of it.
+        ctx = SimpleNamespace(send=AsyncMock())
+        cog = _ig_cog(FakeSession([]), ctx)
+        match = Vids.IG_URL.search("https://www.instagram.com/share/EKEVjy6W7")
+        with patch.object(cog, "_resolve_share_url",
+                          new=AsyncMock(return_value=URL(
+                              "https://www.instagram.com/share/SECOND"))), \
+             patch("modules.picsandvids.instaloader.Post.from_shortcode") as mocked, \
+             patch("modules.picsandvids.asyncio.sleep", new=AsyncMock()):
+            await cog.ig_url(_make_message(ctx), match)
+        mocked.assert_not_called()
+        sent = ctx.send.await_args.args[0]
+        self.assertIn("share", sent)
+        self.assertNotIn("instagram.com", sent)
+        self.assertIsNone(Vids.IG_URL.search(sent))
 
     async def test_failed_post_fallback_uses_matched_url(self):
         # Surrounding text used to make URL(match.string) relative and
@@ -317,6 +349,27 @@ class IgUrlTests(unittest.IsolatedAsyncioTestCase):
             return_value=post)
         sent_file = ctx.send.await_args.kwargs["file"]
         self.assertEqual(sent_file.filename, "REAL123.mp4")
+
+
+class OnMessageTests(unittest.IsolatedAsyncioTestCase):
+    def _cog(self, author_id):
+        cog = _make_cog(FakeSession([]))
+        cog.bot.user = SimpleNamespace(id=42)
+        cog.ig_url = AsyncMock()
+        return cog, SimpleNamespace(
+            content="https://www.instagram.com/p/ABC123/",
+            author=SimpleNamespace(id=author_id))
+
+    async def test_own_message_is_ignored(self):
+        cog, message = self._cog(author_id=42)
+        await cog.on_message(message)
+        cog.ig_url.assert_not_called()
+
+    async def test_other_message_dispatches_ig(self):
+        cog, message = self._cog(author_id=7)
+        await cog.on_message(message)
+        cog.ig_url.assert_awaited_once()
+        self.assertIs(cog.ig_url.await_args.args[0], message)
 
 
 if __name__ == "__main__":
